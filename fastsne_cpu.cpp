@@ -19,6 +19,7 @@
 #include <omp.h>
 #include <fftw3.h>
 #include <unordered_map>
+#include <functional>
 
 struct F2 { float x, y; };
 // native-width float vectors for the kNN scan tile (GCC lowers wider generic vectors through the stack);
@@ -996,8 +997,11 @@ static void run_tsne_sphere_cpu(std::vector<F3>& Y, int64_t N, int K, const std:
 // default --max-grid allows 2^22 padded cells: h stays at --h until the line is about 2^21 h long, then grows with
 // the extent in 1.02 steps (as in 2D).
 // ---------------------------------------------------------------------------------------------
+// --trace: called with the iteration and the current positions every o.trace_every iterations
+using TraceFn = std::function<void(int, const std::vector<float>&)>;
+
 static void run_tsne_1d_cpu(std::vector<float>& Y, int64_t N, int K, const std::vector<int>& I, const std::vector<float>& Pw,
-                            const std::vector<float>& mass, const Opts& o) {
+                            const std::vector<float>& mass, const Opts& o, const TraceFn& trace = nullptr) {
     std::vector<int64_t> roff; std::vector<int> rsrc; std::vector<float> rp;
     build_reverse(N, K, I, Pw, roff, rsrc, rp);
     const bool hasm = !mass.empty();
@@ -1129,6 +1133,7 @@ static void run_tsne_1d_cpu(std::vector<float>& Y, int64_t N, int K, const std::
             u = mom * u - lr * gn * g;
             Y[i] += u; U[i] = u; Gn[i] = gn;
         }
+        if (trace && (it % o.trace_every == 0 || it == total - 1)) trace(it, Y);
         if (it == o.ee_iters - 1) std::fill(U.begin(), U.end(), 0.f);
         t_rep += t1 - t0; t_att += t2 - t1;
         if (it % 100 == 0 || it == total - 1)
@@ -1144,35 +1149,58 @@ static void run_tsne_1d_cpu(std::vector<float>& Y, int64_t N, int K, const std::
 // it depends on d alone: repulsion is an exact circular convolution over M angle cells (no padding) with w and
 // with the tangential force kernel -2 R sin(d) w^2 (linear splat / gather). Attraction and the update are the
 // line's, with the displacement dx replaced by its tangential part R sin(d); positions wrap around the circle.
+// With adapt (--circle auto) the radius is optimised too: scaling R at fixed angles changes the objective by
+// dKL/dlnR = (exag sum_ij p_ij (1 - w_ij) - 1 + sum_ij w_ij^2 / Z) / 2 (ordered pairs; w d^2 = 1 - w), so the ring
+// grows the way a free map does. sum w^2 is a third convolution. R takes the step a free map's points would give its
+// scale, -lr dKL/dlnR / (N R^2), with the points' momentum and gains; positions keep their angles. On return R is the
+// final radius.
 // ---------------------------------------------------------------------------------------------
 static void run_tsne_circle_cpu(std::vector<float>& S, int64_t N, int K, const std::vector<int>& I, const std::vector<float>& Pw,
-                                const std::vector<float>& mass, const Opts& o, float R) {
+                                const std::vector<float>& mass, const Opts& o, float& R, bool adapt, const TraceFn& trace = nullptr) {
     std::vector<int64_t> roff; std::vector<int> rsrc; std::vector<float> rp;
     build_reverse(N, K, I, Pw, roff, rsrc, rp);
     const bool hasm = !mass.empty();
     const int nthr = omp_get_max_threads();
-    const double C = 2 * M_PI * R;
-    const int M = fft_size((int)ceil(C / o.h));
-    const float h = (float)(C / M), ih = 1.f / h, iR = 1.f / R;
-    const int MC = M / 2 + 1;
-    LOG("circle: radius %.2f, circumference %.1f, %d cells of %.4f", R, C, M, h);
-    float* grid = fftwf_alloc_real(M); float* out = fftwf_alloc_real(2 * (size_t)M);
-    fftwf_complex* spec = fftwf_alloc_complex(MC); fftwf_complex* kspec = fftwf_alloc_complex(2 * (size_t)MC);
-    fftwf_complex* ospec = fftwf_alloc_complex(2 * (size_t)MC);
-    fftwf_plan_with_nthreads(std::max(1, std::min(nthr, M / (1 << 16))));
-    fftwf_plan r2c = fftwf_plan_dft_r2c_1d(M, grid, spec, FFTW_ESTIMATE);
-    fftwf_plan c2r2 = fftwf_plan_many_dft_c2r(1, &M, 2, ospec, nullptr, 1, MC, out, nullptr, 1, M, FFTW_ESTIMATE);
-    for (int k = 0; k < 2; k++) {
-        for (int c = 0; c < M; c++) {
-            double d = 2 * M_PI * c / M, sh = sin(0.5 * d);
-            double w = 1.0 / (1.0 + 4.0 * R * R * sh * sh);
-            grid[c] = (float)(k == 0 ? w : -2.0 * R * sin(d) * w * w);
+    double C = 0; float h = 0, ih = 0, iR = 0, k1 = 0;
+    int M = 0, MC = 0;
+    float *grid = nullptr, *out = nullptr;
+    fftwf_complex *spec = nullptr, *kspec = nullptr, *ospec = nullptr;
+    fftwf_plan r2c = nullptr, c2r3 = nullptr;
+    std::vector<float> priv;
+    auto release = [&]() {
+        if (r2c) { fftwf_destroy_plan(r2c); fftwf_destroy_plan(c2r3); }
+        fftwf_free(grid); fftwf_free(out); fftwf_free(spec); fftwf_free(kspec); fftwf_free(ospec);
+    };
+    // grid and kernel spectra (w, tangential force -2 R sin(d) w^2, w^2) for radius R; the grid is rebuilt only when
+    // its cell drifts out of [h/2, 1.02 h]
+    auto setup = [&](float Rn) {
+        R = Rn; C = 2 * M_PI * R; iR = 1.f / R;
+        double cell = M ? C / M : 0;
+        if (!M || cell > 1.02 * o.h || cell < 0.5 * o.h) {
+            release();
+            M = fft_size(std::max(16, (int)ceil(C / o.h))); MC = M / 2 + 1;
+            grid = fftwf_alloc_real(M); out = fftwf_alloc_real(3 * (size_t)M);
+            spec = fftwf_alloc_complex(MC); kspec = fftwf_alloc_complex(3 * (size_t)MC); ospec = fftwf_alloc_complex(3 * (size_t)MC);
+            fftwf_plan_with_nthreads(std::max(1, std::min(nthr, M / (1 << 16))));
+            r2c = fftwf_plan_dft_r2c_1d(M, grid, spec, FFTW_ESTIMATE);
+            c2r3 = fftwf_plan_many_dft_c2r(1, &M, 3, ospec, nullptr, 1, MC, out, nullptr, 1, M, FFTW_ESTIMATE);
+            priv.assign((size_t)M * nthr, 0.f);
         }
-        fftwf_execute(r2c);   // through the plan's own arrays: kspec + MC is not SIMD-aligned when MC is odd
-        memcpy(kspec + (size_t)k * MC, spec, sizeof(fftwf_complex) * MC);
-    }
-    for (size_t t = 0; t < 2 * (size_t)MC; t++) { kspec[t][0] /= M; kspec[t][1] /= M; }
-    const float k1 = (float)(1.0 / (1.0 + 4.0 * R * R * sin(M_PI / M) * sin(M_PI / M)));
+        h = (float)(C / M); ih = 1.f / h;
+        for (int k = 0; k < 3; k++) {
+            for (int c = 0; c < M; c++) {
+                double d = 2 * M_PI * c / M, sh = sin(0.5 * d);
+                double w = 1.0 / (1.0 + 4.0 * (double)R * R * sh * sh);
+                grid[c] = (float)(k == 0 ? w : k == 1 ? -2.0 * R * sin(d) * w * w : w * w);
+            }
+            fftwf_execute(r2c);   // through the plan's own arrays: kspec + MC is not SIMD-aligned when MC is odd
+            memcpy(kspec + (size_t)k * MC, spec, sizeof(fftwf_complex) * MC);
+        }
+        for (size_t t = 0; t < 3 * (size_t)MC; t++) { kspec[t][0] /= M; kspec[t][1] /= M; }
+        k1 = (float)(1.0 / (1.0 + 4.0 * (double)R * R * sin(M_PI / M) * sin(M_PI / M)));
+    };
+    setup(R);
+    LOG("circle: radius %.2f%s, circumference %.1f, %d cells of %.4f", R, adapt ? " (optimised)" : "", C, M, h);
     auto wrap = [&](float s) { s = fmodf(s, (float)C); return s < 0 ? s + (float)C : s; };
     // tangential displacement and kernel for arc positions a, b
     auto pair = [&](float a, float b, float& w) {
@@ -1181,10 +1209,11 @@ static void run_tsne_circle_cpu(std::vector<float>& S, int64_t N, int K, const s
         return 2.f * R * sh * ch;   // R sin(d)
     };
     for (int64_t i = 0; i < N; i++) S[i] = wrap(S[i]);
-    std::vector<float> U(N, 0.f), Gn(N, 1.f), A(N), Gp(N), priv((size_t)M * nthr);
+    std::vector<float> U(N, 0.f), Gn(N, 1.f), A(N), Gp(N), deg;
     float lr = o.lr > 0 ? o.lr : std::max(200.f, (float)N / o.ee);
     int total = o.ee_iters + o.iters;
-    double t_rep = 0, t_att = 0;
+    double t_rep = 0, t_att = 0, vlnR = 0, gR = 1, msum = 0;
+    for (int64_t i = 0; i < N; i++) msum += hasm ? mass[i] : 1.f;
     for (int it = 0; it < total; it++) {
         bool ee = it < o.ee_iters;
         float exag = ee ? o.ee : o.exag, mom = ee ? 0.5f : 0.8f;
@@ -1204,32 +1233,35 @@ static void run_tsne_circle_cpu(std::vector<float>& S, int64_t N, int K, const s
         fftwf_execute(r2c);
         for (int t = 0; t < MC; t++) {
             float sr = spec[t][0], si = spec[t][1];
-            for (int k = 0; k < 2; k++) {
+            for (int k = 0; k < 3; k++) {
                 const float* kk = kspec[(size_t)k * MC + t];
                 ospec[(size_t)k * MC + t][0] = sr * kk[0] - si * kk[1];
                 ospec[(size_t)k * MC + t][1] = sr * kk[1] + si * kk[0];
             }
         }
-        fftwf_execute(c2r2);
-        double Z = 0;
-#pragma omp parallel for reduction(+:Z) schedule(static)
+        fftwf_execute(c2r3);
+        double Z = 0, W2 = 0;
+#pragma omp parallel for reduction(+:Z,W2) schedule(static)
         for (int64_t i = 0; i < N; i++) {
             float u = S[i] * ih; int ix = std::min((int)u, M - 1), ix1 = ix + 1 == M ? 0 : ix + 1; float fx = u - ix;
             float phi = (1 - fx) * out[ix] + fx * out[ix1];
             float dph = (1 - fx) * out[M + ix] + fx * out[M + ix1];
+            float psi = (1 - fx) * out[2 * M + ix] + fx * out[2 * M + ix1];
             float m = hasm ? mass[i] : 1.f;
             float self = (1 - fx) * (1 - fx) + fx * fx + 2 * fx * (1 - fx) * k1;
+            float self2 = (1 - fx) * (1 - fx) + fx * fx + 2 * fx * (1 - fx) * k1 * k1;
             Z += (double)m * (phi - m * self);
+            W2 += (double)m * (psi - m * self2);
             Gp[i] = dph;
         }
-        double t1 = now();
-#pragma omp parallel for schedule(dynamic, 4096)
+        double t1 = now(), Pa = 0;
+#pragma omp parallel for schedule(dynamic, 4096) reduction(+:Pa)
         for (int64_t i = 0; i < N; i++) {
-            float si = S[i], a = 0, w;
+            float si = S[i], a = 0, w, pa = 0;
             const int* nb = &I[i * K]; const float* pw = &Pw[i * K];
-            for (int j = 0; j < K; j++) { float p = pw[j]; if (p == 0.f) continue; float t = pair(si, S[nb[j]], w); a += p * w * t; }
-            for (int64_t e = roff[i]; e < roff[i + 1]; e++) { float t = pair(si, S[rsrc[e]], w); a += rp[e] * w * t; }
-            A[i] = a;
+            for (int j = 0; j < K; j++) { float p = pw[j]; if (p == 0.f) continue; float t = pair(si, S[nb[j]], w); a += p * w * t; pa += p * (1 - w); }
+            for (int64_t e = roff[i]; e < roff[i + 1]; e++) { float t = pair(si, S[rsrc[e]], w); a += rp[e] * w * t; pa += rp[e] * (1 - w); }
+            A[i] = a; Pa += pa;
         }
         double t2 = now();
         if (o.check_grad > 0 && (it == o.ee_iters - 1 || it == total - 1)) {
@@ -1255,14 +1287,27 @@ static void run_tsne_circle_cpu(std::vector<float>& S, int64_t N, int K, const s
             u = std::max(-0.25f * (float)C, std::min(0.25f * (float)C, u));   // at most a quarter turn per step
             S[i] = wrap(S[i] + u); U[i] = u; Gn[i] = gn;
         }
-        if (it == o.ee_iters - 1) std::fill(U.begin(), U.end(), 0.f);
+        if (adapt) {   // radius step; arc positions and velocities scale with R so that angles are kept
+            double G = 0.5 * (exag * Pa - 1.0 + W2 / Z);
+            gR = (std::signbit(G) != std::signbit(vlnR)) ? gR + 0.2 : std::max(gR * 0.8, 0.01);   // the points' gain rule
+            vlnR = mom * vlnR - lr * gR * G / (msum * (double)R * R);
+            double f = exp(std::max(-0.05, std::min(0.05, vlnR)));
+            for (int64_t i = 0; i < N; i++) { S[i] *= (float)f; U[i] *= (float)f; }
+            setup((float)(R * f));
+            for (int64_t i = 0; i < N; i++) S[i] = wrap(S[i]);
+        }
+        if (trace && (it % o.trace_every == 0 || it == total - 1)) {
+            deg.resize(N);
+            for (int64_t i = 0; i < N; i++) deg[i] = S[i] * iR * 57.29578f;
+            trace(it, deg);
+        }
+        if (it == o.ee_iters - 1) { std::fill(U.begin(), U.end(), 0.f); vlnR = 0; gR = 1; }
         t_rep += t1 - t0; t_att += t2 - t1;
         if (it % 100 == 0 || it == total - 1)
-            LOG("iter %4d  Z/N %.4g  (%.1f ms/iter)", it, Z / N, 1e3 * (now() - t0));
+            LOG("iter %4d  radius %8.2f  Z/N %.4g  (%.1f ms/iter)", it, R, Z / N, 1e3 * (now() - t0));
     }
     LOG("optimisation time: repulsion %.1fs, attraction %.1fs", t_rep, t_att);
-    fftwf_destroy_plan(r2c); fftwf_destroy_plan(c2r2);
-    fftwf_free(grid); fftwf_free(out); fftwf_free(spec); fftwf_free(kspec); fftwf_free(ospec);
+    release();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1868,6 +1913,18 @@ int main(int argc, char** argv) {
     std::vector<float>().swap(R.X);
 
     double t_opt = now();
+    // --trace writer: frames of N float32 in output row order (angles in degrees on the circle)
+    FILE* tf = nullptr; std::vector<float> tbuf;
+    TraceFn trace = nullptr;
+    if (!o.trace.empty() && o.dims == 1) {
+        tf = fopen(o.trace.c_str(), "wb");
+        if (!tf) { fprintf(stderr, "cannot write %s\n", o.trace.c_str()); exit(1); }
+        int64_t n64 = N; fwrite(&n64, 8, 1, tf); tbuf.resize(N);
+        trace = [&](int it, const std::vector<float>& P) {
+            for (int64_t i = 0; i < N; i++) tbuf[R.perm[i]] = P[i];   // line: x; circle: degrees (the runner converts)
+            int32_t it32 = it; fwrite(&it32, 4, 1, tf); fwrite(tbuf.data(), 4, N, tf);
+        };
+    }
     if (!o.fixed_y.empty()) {
         // positions from an existing map, matched by id (x, y; or lon, lat with --sphere)
         std::unordered_map<std::string, F2> pos;
@@ -1891,13 +1948,15 @@ int main(int argc, char** argv) {
     } else if (o.circle) {
         // start as the line does (first PC, or noise, at std 1e-4 of arc length), so the map grows from one spot
         // until its ends meet; FASTSNE_CIRCLE_INIT=angle starts at the angle of the first two PCs instead
-        float Rc = o.circle > 0 ? o.circle : (float)(N / (10 * M_PI));
+        // --circle auto: the radius starts at 1 and is optimised with the positions
+        float Rc = o.circle > 0 ? o.circle : 1.f;
         const char* ci = getenv("FASTSNE_CIRCLE_INIT");
         if (ci && !strcmp(ci, "angle")) for (int64_t i = 0; i < N; i++) Y1[i] = Rc * (atan2f(Y[i].y, Y[i].x) + (float)M_PI);
-        run_tsne_circle_cpu(Y1, N, K, R.I, Pw, mass, o, Rc);
+        run_tsne_circle_cpu(Y1, N, K, R.I, Pw, mass, o, Rc, o.circle < 0, trace);
+        LOG("circle: final radius %.2f, circumference %.1f", Rc, 2 * M_PI * Rc);
         for (int64_t i = 0; i < N; i++) Y1[i] = Y1[i] / Rc * 57.29578f;   // degrees
     } else if (o.dims == 1) {
-        run_tsne_1d_cpu(Y1, N, K, R.I, Pw, mass, o);
+        run_tsne_1d_cpu(Y1, N, K, R.I, Pw, mass, o, trace);
     } else if (o.dims == 3) {
         run_tsne_3d_cpu(Y3, N, K, R.I, Pw, mass, o);
     } else if (o.sphere) {
@@ -1937,6 +1996,7 @@ int main(int argc, char** argv) {
     std::vector<F2> Yo(o.dims == 3 ? 0 : N);
     std::vector<F3> Yo3(o.dims == 3 ? N : 0);
     for (int64_t i = 0; i < N; i++) if (o.dims == 3) Yo3[R.perm[i]] = Y3[i]; else Yo[R.perm[i]] = o.dims == 1 ? F2{Y1[i], 0.f} : Y[i];
+    if (tf) { fclose(tf); LOG("wrote %s", o.trace.c_str()); }
     FILE* f = fopen(o.out.c_str(), "w");
     if (!f) { fprintf(stderr, "cannot write %s\n", o.out.c_str()); exit(1); }
     std::vector<char> buf(1 << 20);
