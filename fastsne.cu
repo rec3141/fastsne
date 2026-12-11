@@ -1581,7 +1581,7 @@ static void run_project(const Opts& o) {
 int main(int argc, char** argv) {
     Opts o;
     parse_args(argc, argv, o);
-    if (o.dims == 1 || o.init_random) { fprintf(stderr, "%s is only in fastsne_cpu\n", o.circle != 0 ? "--circle" : o.dims == 1 ? "--dims 1" : "--init random"); exit(1); }
+    if (o.dims == 1 || o.init_random || !o.trace.empty()) { fprintf(stderr, "%s is only in fastsne_cpu\n", o.circle != 0 ? "--circle" : o.dims == 1 ? "--dims 1" : !o.trace.empty() ? "--trace" : "--init random"); exit(1); }
     if (o.nprobe < 0) o.nprobe = 32;
     if (o.refine < 0) o.refine = 1;
     if (!o.project.empty()) { run_project(o); return 0; }

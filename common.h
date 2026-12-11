@@ -54,7 +54,7 @@ struct Opts {
     int max_grid = -1;          // max padded FFT size (8192; sphere 512, 3D 1024, per axis)
     float sphere = 0;           // embed on a sphere of this radius (0 = plane, -1 = auto)
     int dims = 2;               // embedding dimensions: 1 (line, CPU only), 2 (plane) or 3 (free 3D)
-    float circle = 0;           // CPU: embed on a circle of this radius (0 = off, -1 = auto); implies --dims 1
+    float circle = 0;           // CPU: embed on a circle of this radius (0 = off, -1 = auto: radius optimised); implies --dims 1
     bool init_random = false;   // CPU: start from seeded Gaussian noise (std 1e-4) instead of the leading PCs
     double sample = 1.0;        // keep each row with this probability
     uint64_t seed = 1;
@@ -70,6 +70,8 @@ struct Opts {
     std::string fixed_y;        // take positions from this map (id, x|lon, y|lat) instead of optimising
     std::string knn_out;        // write the kNN graph: N x k int32 neighbour row numbers, input order
     std::string diag;           // write per-point kNN radius diagnostics
+    std::string trace;          // CPU, line / circle: write the positions every trace_every iterations to this file
+    int trace_every = 10;
     float mass_min = 0.02f;
     std::string mass_file;      // optional per-row masses (one float per line, input order)
     std::string anchor_file;    // sphere: per-row group ids, one column per rank (input order; -1 = none)
@@ -534,10 +536,14 @@ static void usage() {
         "  --dims 1           (fastsne_cpu) line embedding; output id x. 1D FFT field; defaults change to --h 0.05\n"
         "                     (repulsive force error about 0.5%%) --max-grid 4194304 (padded cells). Same exclusions\n"
         "                     as --dims 3\n"
-        "  --circle R|auto    (fastsne_cpu) embed on a circle of radius R (auto: circumference N/5); chord-distance\n"
-        "                     kernel, exact periodic 1D FFT field; output id angle (degrees). Implies --dims 1\n"
+        "  --circle R|auto    (fastsne_cpu) embed on a circle of radius R, or (auto) on one whose radius is optimised\n"
+        "                     with the positions; chord-distance kernel, exact periodic 1D FFT field; output id angle\n"
+        "                     (degrees). Implies --dims 1\n"
         "  --init pca|random  (fastsne_cpu, plane / line / 3D) start from the leading PCs (default) or from seeded\n"
         "                     Gaussian noise of the same scale (--seed)\n"
+        "  --trace F [--trace-every N]  (fastsne_cpu, line / circle) write the positions every N iterations (10) to F:\n"
+        "                     int64 N, then per frame int32 iteration and N float32 (x, or angle in degrees), in output\n"
+        "                     row order, so an animation can be drawn from it\n"
         "  --anchor-file F --anchor W1,W2,..  sphere: pull each point toward the centroid of its group at each rank\n"
         "                     (F: whitespace-separated group ids, one row per input row, one column per rank, -1 = none)\n"
         "  --shrink G         shrink big homogeneous groups: kNN label-propagation groups with n > ref points\n"
@@ -604,6 +610,8 @@ static void parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--write-knn") o.knn_out = nx();
         else if (a == "--fixed-y") o.fixed_y = nx();
         else if (a == "--diag") o.diag = nx();
+        else if (a == "--trace") o.trace = nx();
+        else if (a == "--trace-every") { o.trace_every = atoi(nx().c_str()); if (o.trace_every < 1) usage(); }
         else if (a == "--mass-min") o.mass_min = atof(nx().c_str());
         else if (a == "--mass-file") o.mass_file = nx();
         else if (a == "--anchor-file") o.anchor_file = nx();
@@ -625,6 +633,7 @@ static void parse_args(int argc, char** argv, Opts& o) {
                         : !o.save_model.empty() ? "--save-model" : !o.project.empty() ? "--project" : nullptr;
         if (bad) { fprintf(stderr, "--dims %d does not combine with %s\n", o.dims, bad); exit(1); }
     }
+    if (!o.trace.empty() && o.dims != 1) { fprintf(stderr, "--trace needs --dims 1 or --circle\n"); exit(1); }
     if (o.circle != 0 && o.dims != 1) { fprintf(stderr, "--circle does not combine with --dims %d\n", o.dims); exit(1); }
     if (o.perplexity <= 0) o.perplexity = o.k / 3.f;
     if (o.h <= 0) o.h = o.sphere != 0 ? 0.28f : o.dims == 3 ? 0.5f : o.dims == 1 ? 0.05f : 0.25f;

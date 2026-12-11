@@ -214,11 +214,16 @@ points and takes 0.1 s per iteration.
 
 `--dims 1` embeds on a line (output `id x`). Repulsion is one 1D FFT convolution with linear splat and gather;
 a 1D grid is cheap, so the defaults are `--h 0.05 --max-grid 4194304` (measured error of the repulsive force about
-0.5%). `--circle R|auto` embeds on a circle of radius R (auto: circumference N/5; output `id angle` in degrees): the
-kernel acts on chord distance, so it depends only on the angle between two points and the repulsion is an exact
-periodic 1D FFT, with no padding. The circle starts all points in a small arc, as the line does, and grows until
-its ends meet. Neither combines with `--sphere`, `--anchor-file`, `--fixed-y`, `--save-model` or `--project`.
-`--init random` (CPU build, line / plane / 3D / circle) starts from seeded Gaussian noise instead of the leading PCs.
+0.5%). `--circle R|auto` embeds on a circle (output `id angle` in degrees). The kernel acts on chord distance, so it
+depends only on the angle between two points and the repulsion is an exact periodic 1D FFT, with no padding. With
+`auto` the radius is a free parameter: it starts at 1 and takes gradient steps on the same objective as the points
+(with their momentum and gains), so the ring grows the way an unconstrained map does and its ends always meet. A
+fixed radius R closes only if the map, which starts in a small arc, grows to 2πR in the iterations given; a line
+reaches 370–430 units in the default 2,000 iterations, whatever N. Neither mode combines with `--sphere`,
+`--anchor-file`, `--fixed-y`, `--save-model` or `--project`. `--init random` (CPU build, line / plane / 3D / circle)
+starts from seeded Gaussian noise instead of the leading PCs. `--trace F [--trace-every N]` writes the line or
+circle positions every N iterations (default 10) to F, for animations: int64 N, then per frame an int32 iteration
+and N float32 (x, or angle in degrees) in output row order.
 
 ```
 python3 tools/shred_tnf.py --len 10000 --step 1000 --k 5 genome.fna.gz > shreds.tsv     # or --cov 30 for reads
