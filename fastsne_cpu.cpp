@@ -991,6 +991,281 @@ static void run_tsne_sphere_cpu(std::vector<F3>& Y, int64_t N, int K, const std:
 }
 
 // ---------------------------------------------------------------------------------------------
+// Line embedding (--dims 1): the planar pipeline on a line. Repulsion from one 1D FFT convolution of the gridded
+// density with 1/(1+x^2) and its derivative (linear splat / gather, padded length 2G). A 1D grid is cheap, so the
+// default --max-grid allows 2^22 padded cells: h stays at --h until the line is about 2^21 h long, then grows with
+// the extent in 1.02 steps (as in 2D).
+// ---------------------------------------------------------------------------------------------
+static void run_tsne_1d_cpu(std::vector<float>& Y, int64_t N, int K, const std::vector<int>& I, const std::vector<float>& Pw,
+                            const std::vector<float>& mass, const Opts& o) {
+    std::vector<int64_t> roff; std::vector<int> rsrc; std::vector<float> rp;
+    build_reverse(N, K, I, Pw, roff, rsrc, rp);
+    const bool hasm = !mass.empty();
+    const int nthr = omp_get_max_threads();
+    std::vector<float> U(N, 0.f), Gn(N, 1.f), A(N), Gp(N), priv;
+    float lr = o.lr > 0 ? o.lr : std::max(200.f, (float)N / o.ee);
+    int total = o.ee_iters + o.iters, Gcur = 0, P = 0;
+    float hcur = 0;
+    float *grid = nullptr, *out = nullptr;
+    fftwf_complex *spec = nullptr, *kspec = nullptr, *ospec = nullptr;
+    fftwf_plan r2c = nullptr, c2r2 = nullptr;
+    auto release = [&]() {
+        if (!P) return;
+        fftwf_destroy_plan(r2c); fftwf_destroy_plan(c2r2);
+        fftwf_free(grid); fftwf_free(out); fftwf_free(spec); fftwf_free(kspec); fftwf_free(ospec);
+        P = 0;
+    };
+    double t_rep = 0, t_att = 0;
+    for (int it = 0; it < total; it++) {
+        bool ee = it < o.ee_iters;
+        float exag = ee ? o.ee : o.exag, mom = ee ? 0.5f : 0.8f;
+        double t0 = now();
+        float xmn = 1e30f, xmx = -1e30f;
+#pragma omp parallel for reduction(min:xmn) reduction(max:xmx) schedule(static)
+        for (int64_t i = 0; i < N; i++) { xmn = std::min(xmn, Y[i]); xmx = std::max(xmx, Y[i]); }
+        float ext = xmx - xmn, h = o.h;
+        int need = (int)ceilf(ext / h) + 3, Gmax = o.max_grid / 2;
+        if (need > Gmax) {
+            float hh = ext / (Gmax - 3);
+            h = o.h * powf(1.02f, ceilf(logf(hh / o.h) / logf(1.02f)));
+            need = (int)ceilf(ext / h) + 3;
+        }
+        int G = std::max(64, fft_size(need));
+        if (G < Gcur && G * 3 / 2 > Gcur) G = Gcur;
+        if (2 * G != P) {
+            release();
+            P = 2 * G;
+            const int PC = P / 2 + 1;
+            grid = fftwf_alloc_real(P); out = fftwf_alloc_real(2 * (size_t)P);
+            spec = fftwf_alloc_complex(PC); kspec = fftwf_alloc_complex(2 * (size_t)PC); ospec = fftwf_alloc_complex(2 * (size_t)PC);
+            fftwf_plan_with_nthreads(std::max(1, std::min(nthr, P / (1 << 16))));
+            r2c = fftwf_plan_dft_r2c_1d(P, grid, spec, FFTW_ESTIMATE);
+            c2r2 = fftwf_plan_many_dft_c2r(1, &P, 2, ospec, nullptr, 1, PC, out, nullptr, 1, P, FFTW_ESTIMATE);
+            hcur = 0;
+        }
+        Gcur = G;
+        const int PC = P / 2 + 1;
+        if (h != hcur) {   // kernel spectra: w = 1/(1+x^2) and dw/dx = -2x w^2 (zero at the Nyquist offset)
+            hcur = h;
+            for (int k = 0; k < 2; k++) {
+                for (int c = 0; c < P; c++) {
+                    int dx = c < P / 2 ? c : c - P;
+                    float x = dx * h, w = 1.f / (1.f + x * x);
+                    grid[c] = k == 0 ? w : (c == P / 2 ? 0.f : -2.f * x * w * w);
+                }
+                fftwf_execute(r2c);   // through the plan's own arrays: kspec + PC is not SIMD-aligned when PC is odd
+                memcpy(kspec + (size_t)k * PC, spec, sizeof(fftwf_complex) * PC);
+            }
+            for (size_t t = 0; t < 2 * (size_t)PC; t++) { kspec[t][0] /= P; kspec[t][1] /= P; }
+        }
+        float x0 = 0.5f * (xmn + xmx) - 0.5f * (G - 1) * h, ih = 1.f / h;
+        memset(grid, 0, (size_t)P * 4);
+        // per-thread splat copies of the G + 1 occupied cells, summed
+        const int W = G + 1;
+        priv.resize((size_t)W * nthr);
+#pragma omp parallel
+        {
+            float* pg = priv.data() + (size_t)W * omp_get_thread_num();
+            memset(pg, 0, (size_t)W * 4);
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < N; i++) {
+                float u = (Y[i] - x0) * ih; int ix = (int)floorf(u); float fx = u - ix, m = hasm ? mass[i] : 1.f;
+                pg[ix] += m * (1 - fx); pg[ix + 1] += m * fx;
+            }
+#pragma omp for schedule(static)
+            for (int c = 0; c < W; c++) { float s = 0; for (int t = 0; t < nthr; t++) s += priv[(size_t)W * t + c]; grid[c] = s; }
+        }
+        fftwf_execute(r2c);
+        for (int t = 0; t < PC; t++) {
+            float sr = spec[t][0], si = spec[t][1];
+            for (int k = 0; k < 2; k++) {
+                const float* kk = kspec[(size_t)k * PC + t];
+                ospec[(size_t)k * PC + t][0] = sr * kk[0] - si * kk[1];
+                ospec[(size_t)k * PC + t][1] = sr * kk[1] + si * kk[0];
+            }
+        }
+        fftwf_execute(c2r2);
+        double Z = 0;
+        const float k1 = 1.f / (1.f + h * h);
+#pragma omp parallel for reduction(+:Z) schedule(static)
+        for (int64_t i = 0; i < N; i++) {
+            float u = (Y[i] - x0) * ih; int ix = (int)floorf(u); float fx = u - ix;
+            float phi = (1 - fx) * out[ix] + fx * out[ix + 1];
+            float dph = (1 - fx) * out[P + ix] + fx * out[P + ix + 1];
+            float m = hasm ? mass[i] : 1.f;
+            float self = (1 - fx) * (1 - fx) + fx * fx + 2 * fx * (1 - fx) * k1;
+            Z += (double)m * (phi - m * self);
+            Gp[i] = dph;
+        }
+        double t1 = now();
+#pragma omp parallel for schedule(dynamic, 4096)
+        for (int64_t i = 0; i < N; i++) {
+            float yi = Y[i], a = 0;
+            const int* nb = &I[i * K]; const float* pw = &Pw[i * K];
+            for (int j = 0; j < K; j++) { float p = pw[j]; if (p == 0.f) continue; float dx = yi - Y[nb[j]]; a += p * dx / (1.f + dx * dx); }
+            for (int64_t e = roff[i]; e < roff[i + 1]; e++) { float dx = yi - Y[rsrc[e]]; a += rp[e] * dx / (1.f + dx * dx); }
+            A[i] = a;
+        }
+        double t2 = now();
+        if (o.check_grad > 0 && (it == o.ee_iters - 1 || it == total - 1)) {
+            int nq = (int)std::min<int64_t>(o.check_grad, N);
+            std::mt19937 r2(7); double num = 0, den = 0;
+            for (int q = 0; q < nq; q++) {
+                int64_t s = r2() % N; double f = 0;
+#pragma omp parallel for reduction(+:f) schedule(static)
+                for (int64_t j = 0; j < N; j++) {
+                    if (j == s) continue;
+                    float dx = Y[s] - Y[j], w = 1.f / (1.f + dx * dx); f += (hasm ? mass[j] : 1.f) * w * w * dx;
+                }
+                double a = -0.5 * Gp[s]; num += (a - f) * (a - f); den += f * f;
+            }
+            LOG("grad check it %d: rel. error of repulsive force %.4f (h=%.3f, P=%d)", it, sqrt(num / den), h, P);
+            t2 = now();
+        }
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < N; i++) {
+            float m = hasm ? mass[i] : 1.f, g = exag * A[i] + (float)(0.5 * m / Z) * Gp[i], u = U[i], gn = Gn[i];
+            gn = (std::signbit(g) != std::signbit(u)) ? gn + 0.2f : std::max(gn * 0.8f, 0.01f);
+            u = mom * u - lr * gn * g;
+            Y[i] += u; U[i] = u; Gn[i] = gn;
+        }
+        if (it == o.ee_iters - 1) std::fill(U.begin(), U.end(), 0.f);
+        t_rep += t1 - t0; t_att += t2 - t1;
+        if (it % 100 == 0 || it == total - 1)
+            LOG("iter %4d  extent %10.2f  grid %8d  h %.3f  Z/N %.4g  (%.1f ms/iter)", it, ext, P, h, Z / N, 1e3 * (now() - t0));
+    }
+    LOG("optimisation time: repulsion %.1fs, attraction %.1fs", t_rep, t_att);
+    release();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Circle embedding (--circle R): points on a circle of radius R, positions kept as arc length s in [0, 2 pi R).
+// The Cauchy kernel acts on chord distance, w = 1 / (1 + 4 R^2 sin^2(d/2)) for the angle d between two points, so
+// it depends on d alone: repulsion is an exact circular convolution over M angle cells (no padding) with w and
+// with the tangential force kernel -2 R sin(d) w^2 (linear splat / gather). Attraction and the update are the
+// line's, with the displacement dx replaced by its tangential part R sin(d); positions wrap around the circle.
+// ---------------------------------------------------------------------------------------------
+static void run_tsne_circle_cpu(std::vector<float>& S, int64_t N, int K, const std::vector<int>& I, const std::vector<float>& Pw,
+                                const std::vector<float>& mass, const Opts& o, float R) {
+    std::vector<int64_t> roff; std::vector<int> rsrc; std::vector<float> rp;
+    build_reverse(N, K, I, Pw, roff, rsrc, rp);
+    const bool hasm = !mass.empty();
+    const int nthr = omp_get_max_threads();
+    const double C = 2 * M_PI * R;
+    const int M = fft_size((int)ceil(C / o.h));
+    const float h = (float)(C / M), ih = 1.f / h, iR = 1.f / R;
+    const int MC = M / 2 + 1;
+    LOG("circle: radius %.2f, circumference %.1f, %d cells of %.4f", R, C, M, h);
+    float* grid = fftwf_alloc_real(M); float* out = fftwf_alloc_real(2 * (size_t)M);
+    fftwf_complex* spec = fftwf_alloc_complex(MC); fftwf_complex* kspec = fftwf_alloc_complex(2 * (size_t)MC);
+    fftwf_complex* ospec = fftwf_alloc_complex(2 * (size_t)MC);
+    fftwf_plan_with_nthreads(std::max(1, std::min(nthr, M / (1 << 16))));
+    fftwf_plan r2c = fftwf_plan_dft_r2c_1d(M, grid, spec, FFTW_ESTIMATE);
+    fftwf_plan c2r2 = fftwf_plan_many_dft_c2r(1, &M, 2, ospec, nullptr, 1, MC, out, nullptr, 1, M, FFTW_ESTIMATE);
+    for (int k = 0; k < 2; k++) {
+        for (int c = 0; c < M; c++) {
+            double d = 2 * M_PI * c / M, sh = sin(0.5 * d);
+            double w = 1.0 / (1.0 + 4.0 * R * R * sh * sh);
+            grid[c] = (float)(k == 0 ? w : -2.0 * R * sin(d) * w * w);
+        }
+        fftwf_execute(r2c);   // through the plan's own arrays: kspec + MC is not SIMD-aligned when MC is odd
+        memcpy(kspec + (size_t)k * MC, spec, sizeof(fftwf_complex) * MC);
+    }
+    for (size_t t = 0; t < 2 * (size_t)MC; t++) { kspec[t][0] /= M; kspec[t][1] /= M; }
+    const float k1 = (float)(1.0 / (1.0 + 4.0 * R * R * sin(M_PI / M) * sin(M_PI / M)));
+    auto wrap = [&](float s) { s = fmodf(s, (float)C); return s < 0 ? s + (float)C : s; };
+    // tangential displacement and kernel for arc positions a, b
+    auto pair = [&](float a, float b, float& w) {
+        float sh, ch; sincosf(0.5f * (a - b) * iR, &sh, &ch);
+        w = 1.f / (1.f + 4.f * R * R * sh * sh);
+        return 2.f * R * sh * ch;   // R sin(d)
+    };
+    for (int64_t i = 0; i < N; i++) S[i] = wrap(S[i]);
+    std::vector<float> U(N, 0.f), Gn(N, 1.f), A(N), Gp(N), priv((size_t)M * nthr);
+    float lr = o.lr > 0 ? o.lr : std::max(200.f, (float)N / o.ee);
+    int total = o.ee_iters + o.iters;
+    double t_rep = 0, t_att = 0;
+    for (int it = 0; it < total; it++) {
+        bool ee = it < o.ee_iters;
+        float exag = ee ? o.ee : o.exag, mom = ee ? 0.5f : 0.8f;
+        double t0 = now();
+#pragma omp parallel
+        {
+            float* pg = priv.data() + (size_t)M * omp_get_thread_num();
+            memset(pg, 0, (size_t)M * 4);
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < N; i++) {
+                float u = S[i] * ih; int ix = std::min((int)u, M - 1); float fx = u - ix, m = hasm ? mass[i] : 1.f;
+                pg[ix] += m * (1 - fx); pg[ix + 1 == M ? 0 : ix + 1] += m * fx;
+            }
+#pragma omp for schedule(static)
+            for (int c = 0; c < M; c++) { float s = 0; for (int t = 0; t < nthr; t++) s += priv[(size_t)M * t + c]; grid[c] = s; }
+        }
+        fftwf_execute(r2c);
+        for (int t = 0; t < MC; t++) {
+            float sr = spec[t][0], si = spec[t][1];
+            for (int k = 0; k < 2; k++) {
+                const float* kk = kspec[(size_t)k * MC + t];
+                ospec[(size_t)k * MC + t][0] = sr * kk[0] - si * kk[1];
+                ospec[(size_t)k * MC + t][1] = sr * kk[1] + si * kk[0];
+            }
+        }
+        fftwf_execute(c2r2);
+        double Z = 0;
+#pragma omp parallel for reduction(+:Z) schedule(static)
+        for (int64_t i = 0; i < N; i++) {
+            float u = S[i] * ih; int ix = std::min((int)u, M - 1), ix1 = ix + 1 == M ? 0 : ix + 1; float fx = u - ix;
+            float phi = (1 - fx) * out[ix] + fx * out[ix1];
+            float dph = (1 - fx) * out[M + ix] + fx * out[M + ix1];
+            float m = hasm ? mass[i] : 1.f;
+            float self = (1 - fx) * (1 - fx) + fx * fx + 2 * fx * (1 - fx) * k1;
+            Z += (double)m * (phi - m * self);
+            Gp[i] = dph;
+        }
+        double t1 = now();
+#pragma omp parallel for schedule(dynamic, 4096)
+        for (int64_t i = 0; i < N; i++) {
+            float si = S[i], a = 0, w;
+            const int* nb = &I[i * K]; const float* pw = &Pw[i * K];
+            for (int j = 0; j < K; j++) { float p = pw[j]; if (p == 0.f) continue; float t = pair(si, S[nb[j]], w); a += p * w * t; }
+            for (int64_t e = roff[i]; e < roff[i + 1]; e++) { float t = pair(si, S[rsrc[e]], w); a += rp[e] * w * t; }
+            A[i] = a;
+        }
+        double t2 = now();
+        if (o.check_grad > 0 && (it == o.ee_iters - 1 || it == total - 1)) {
+            int nq = (int)std::min<int64_t>(o.check_grad, N);
+            std::mt19937 r2(7); double num = 0, den = 0, zs = 0;
+            for (int q = 0; q < nq; q++) {
+                int64_t s = r2() % N; double f = 0, z = 0;
+#pragma omp parallel for reduction(+:f,z) schedule(static)
+                for (int64_t j = 0; j < N; j++) {
+                    if (j == s) continue;
+                    float w, t = pair(S[s], S[j], w), m = hasm ? mass[j] : 1.f; f += m * w * w * t; z += m * w;
+                }
+                double a = -0.5 * Gp[s]; num += (a - f) * (a - f); den += f * f; zs += z;
+            }
+            LOG("grad check it %d: rel. error of repulsive force %.4f, Z grid %.4g vs sampled exact %.4g", it, sqrt(num / den), Z, zs / nq * N);
+            t2 = now();
+        }
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < N; i++) {
+            float m = hasm ? mass[i] : 1.f, g = exag * A[i] + (float)(0.5 * m / Z) * Gp[i], u = U[i], gn = Gn[i];
+            gn = (std::signbit(g) != std::signbit(u)) ? gn + 0.2f : std::max(gn * 0.8f, 0.01f);
+            u = mom * u - lr * gn * g;
+            u = std::max(-0.25f * (float)C, std::min(0.25f * (float)C, u));   // at most a quarter turn per step
+            S[i] = wrap(S[i] + u); U[i] = u; Gn[i] = gn;
+        }
+        if (it == o.ee_iters - 1) std::fill(U.begin(), U.end(), 0.f);
+        t_rep += t1 - t0; t_att += t2 - t1;
+        if (it % 100 == 0 || it == total - 1)
+            LOG("iter %4d  Z/N %.4g  (%.1f ms/iter)", it, Z / N, 1e3 * (now() - t0));
+    }
+    LOG("optimisation time: repulsion %.1fs, attraction %.1fs", t_rep, t_att);
+    fftwf_destroy_plan(r2c); fftwf_destroy_plan(c2r2);
+    fftwf_free(grid); fftwf_free(out); fftwf_free(spec); fftwf_free(kspec); fftwf_free(ospec);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Free 3D embedding (--dims 3): the sphere's 3D FFT field (cubic Lagrange splat / gather, pruned in-place
 // transforms, real / imaginary kernel spectra, 28 bytes per padded cell) on a plain 3D map. The padded grid P^3 is
 // fixed for the run (planned once); each iteration centres it on the points' bounding box, and once the map
@@ -1553,28 +1828,42 @@ int main(int argc, char** argv) {
         for (int64_t i = 0; i < N; i++) mass[i] = mi[R.perm[i]];
     }
 
-    // init: first two PCs scaled to std 1e-4 (plane), the first three so scaled (3D), or the direction of the
-    // first three PCs (sphere)
+    // init: first two PCs scaled to std 1e-4 (plane), the first one (line) or three (3D) so scaled, or the
+    // direction of the first three PCs (sphere). --init random puts seeded Gaussian noise of the same scale in
+    // place of the PCs (R.X itself is kept: --save-model stores it).
+    std::vector<float> Xi;
+    const float* X0 = R.X.data();
+    int XS = DP;
+    if (o.init_random) {
+        std::mt19937_64 rg(o.seed * 0x9E3779B97F4A7C15ull + 12345);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        Xi.resize((size_t)N * 3);
+        for (auto& v : Xi) v = nd(rg);
+        X0 = Xi.data(); XS = 3;
+    }
     std::vector<F2> Y(N);
     double sd = 0;
-    for (int64_t i = 0; i < N; i++) sd += (double)R.X[(size_t)i * DP] * R.X[(size_t)i * DP];
+    for (int64_t i = 0; i < N; i++) sd += (double)X0[(size_t)i * XS] * X0[(size_t)i * XS];
     sd = sqrt(sd / N);
     float sc = (float)(1e-4 / std::max(sd, 1e-12));
-    for (int64_t i = 0; i < N; i++) Y[i] = {R.X[(size_t)i * DP] * sc, R.X[(size_t)i * DP + 1] * sc};
+    for (int64_t i = 0; i < N; i++) Y[i] = {X0[(size_t)i * XS] * sc, X0[(size_t)i * XS + 1] * sc};
+    std::vector<float> Y1;
+    if (o.dims == 1) { Y1.resize(N); for (int64_t i = 0; i < N; i++) Y1[i] = Y[i].x; }
     std::vector<F3> Y3;
     if (o.dims == 3) {
         Y3.resize(N);
-        for (int64_t i = 0; i < N; i++) { const float* p = &R.X[(size_t)i * DP]; Y3[i] = {p[0] * sc, p[1] * sc, p[2] * sc}; }
+        for (int64_t i = 0; i < N; i++) { const float* p = &X0[(size_t)i * XS]; Y3[i] = {p[0] * sc, p[1] * sc, p[2] * sc}; }
     } else if (o.sphere) {
         if (o.sphere < 0) o.sphere = sqrtf((float)N) / 12.f;
         Y3.resize(N);
         for (int64_t i = 0; i < N; i++) {
-            const float* p = &R.X[(size_t)i * DP];
+            const float* p = &X0[(size_t)i * XS];
             float x = p[0], y = p[1], z = p[2], r = sqrtf(x * x + y * y + z * z);
             if (!(r > 0)) { x = 1; y = z = 0; r = 1; }
             Y3[i] = {o.sphere * x / r, o.sphere * y / r, o.sphere * z / r};
         }
     }
+    std::vector<float>().swap(Xi);
     if (!o.save_model.empty()) model.X = R.X;
     std::vector<float>().swap(R.X);
 
@@ -1599,6 +1888,16 @@ int main(int argc, char** argv) {
         }
         if (miss) { fprintf(stderr, "%lld of %lld input rows have no position in %s\n", (long long)miss, (long long)N, o.fixed_y.c_str()); exit(1); }
         LOG("positions from %s", o.fixed_y.c_str());
+    } else if (o.circle) {
+        // start as the line does (first PC, or noise, at std 1e-4 of arc length), so the map grows from one spot
+        // until its ends meet; FASTSNE_CIRCLE_INIT=angle starts at the angle of the first two PCs instead
+        float Rc = o.circle > 0 ? o.circle : (float)(N / (10 * M_PI));
+        const char* ci = getenv("FASTSNE_CIRCLE_INIT");
+        if (ci && !strcmp(ci, "angle")) for (int64_t i = 0; i < N; i++) Y1[i] = Rc * (atan2f(Y[i].y, Y[i].x) + (float)M_PI);
+        run_tsne_circle_cpu(Y1, N, K, R.I, Pw, mass, o, Rc);
+        for (int64_t i = 0; i < N; i++) Y1[i] = Y1[i] / Rc * 57.29578f;   // degrees
+    } else if (o.dims == 1) {
+        run_tsne_1d_cpu(Y1, N, K, R.I, Pw, mass, o);
     } else if (o.dims == 3) {
         run_tsne_3d_cpu(Y3, N, K, R.I, Pw, mass, o);
     } else if (o.sphere) {
@@ -1637,15 +1936,16 @@ int main(int argc, char** argv) {
     }
     std::vector<F2> Yo(o.dims == 3 ? 0 : N);
     std::vector<F3> Yo3(o.dims == 3 ? N : 0);
-    for (int64_t i = 0; i < N; i++) if (o.dims == 3) Yo3[R.perm[i]] = Y3[i]; else Yo[R.perm[i]] = Y[i];
+    for (int64_t i = 0; i < N; i++) if (o.dims == 3) Yo3[R.perm[i]] = Y3[i]; else Yo[R.perm[i]] = o.dims == 1 ? F2{Y1[i], 0.f} : Y[i];
     FILE* f = fopen(o.out.c_str(), "w");
     if (!f) { fprintf(stderr, "cannot write %s\n", o.out.c_str()); exit(1); }
     std::vector<char> buf(1 << 20);
     setvbuf(f, buf.data(), _IOFBF, buf.size());
-    fputs(o.dims == 3 ? "id\tx\ty\tz\n" : o.sphere ? "id\tlon\tlat\n" : "id\tx\ty\n", f);
+    fputs(o.circle ? "id\tangle\n" : o.dims == 1 ? "id\tx\n" : o.dims == 3 ? "id\tx\ty\tz\n" : o.sphere ? "id\tlon\tlat\n" : "id\tx\ty\n", f);
     for (int64_t i = 0; i < N; i++) {
         fwrite(d.ids.data() + d.idoff[i], 1, d.idoff[i + 1] - d.idoff[i], f);
-        if (o.dims == 3) fprintf(f, "\t%.4f\t%.4f\t%.4f\n", Yo3[i].x, Yo3[i].y, Yo3[i].z);
+        if (o.dims == 1) fprintf(f, "\t%.4f\n", Yo[i].x);
+        else if (o.dims == 3) fprintf(f, "\t%.4f\t%.4f\t%.4f\n", Yo3[i].x, Yo3[i].y, Yo3[i].z);
         else fprintf(f, "\t%.4f\t%.4f\n", Yo[i].x, Yo[i].y);
     }
     fclose(f);
