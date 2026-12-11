@@ -53,7 +53,9 @@ struct Opts {
     float h = -1;               // grid spacing in embedding units (0.25; sphere 0.28, 3D 0.5)
     int max_grid = -1;          // max padded FFT size (8192; sphere 512, 3D 1024, per axis)
     float sphere = 0;           // embed on a sphere of this radius (0 = plane, -1 = auto)
-    int dims = 2;               // embedding dimensions: 2 (plane) or 3 (free 3D)
+    int dims = 2;               // embedding dimensions: 1 (line, CPU only), 2 (plane) or 3 (free 3D)
+    float circle = 0;           // CPU: embed on a circle of this radius (0 = off, -1 = auto); implies --dims 1
+    bool init_random = false;   // CPU: start from seeded Gaussian noise (std 1e-4) instead of the leading PCs
     double sample = 1.0;        // keep each row with this probability
     uint64_t seed = 1;
     int threads = 0;
@@ -529,6 +531,13 @@ static void usage() {
         "                     grid). Memory per padded cell: 28 bytes on the CPU (30 GB at 1024^3, 101 GB at 1536^3),\n"
         "                     56 on the GPU (7.5 GB at 512^3). Not with --sphere, --anchor-file, --fixed-y,\n"
         "                     --save-model or --project\n"
+        "  --dims 1           (fastsne_cpu) line embedding; output id x. 1D FFT field; defaults change to --h 0.05\n"
+        "                     (repulsive force error about 0.5%%) --max-grid 4194304 (padded cells). Same exclusions\n"
+        "                     as --dims 3\n"
+        "  --circle R|auto    (fastsne_cpu) embed on a circle of radius R (auto: circumference N/5); chord-distance\n"
+        "                     kernel, exact periodic 1D FFT field; output id angle (degrees). Implies --dims 1\n"
+        "  --init pca|random  (fastsne_cpu, plane / line / 3D) start from the leading PCs (default) or from seeded\n"
+        "                     Gaussian noise of the same scale (--seed)\n"
         "  --anchor-file F --anchor W1,W2,..  sphere: pull each point toward the centroid of its group at each rank\n"
         "                     (F: whitespace-separated group ids, one row per input row, one column per rank, -1 = none)\n"
         "  --shrink G         shrink big homogeneous groups: kNN label-propagation groups with n > ref points\n"
@@ -578,7 +587,9 @@ static void parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--h") o.h = atof(nx().c_str());
         else if (a == "--max-grid") o.max_grid = atoi(nx().c_str());
         else if (a == "--sphere") { std::string v = nx(); o.sphere = v == "auto" ? -1.f : (float)atof(v.c_str()); if (o.sphere == 0) usage(); }
-        else if (a == "--dims") { o.dims = atoi(nx().c_str()); if (o.dims != 2 && o.dims != 3) usage(); }
+        else if (a == "--dims") { o.dims = atoi(nx().c_str()); if (o.dims < 1 || o.dims > 3) usage(); }
+        else if (a == "--circle") { std::string v = nx(); o.circle = v == "auto" ? -1.f : (float)atof(v.c_str()); if (o.circle == 0) usage(); o.dims = 1; }
+        else if (a == "--init") { std::string v = nx(); if (v != "pca" && v != "random") usage(); o.init_random = v == "random"; }
         else if (a == "--sample") o.sample = atof(nx().c_str());
         else if (a == "--seed") o.seed = strtoull(nx().c_str(), 0, 10);
         else if (a == "--threads") o.threads = atoi(nx().c_str());
@@ -609,14 +620,15 @@ static void parse_args(int argc, char** argv, Opts& o) {
         else usage();
     }
     if (o.inputs.empty()) usage();
-    if (o.dims == 3) {
+    if (o.dims != 2) {
         const char* bad = o.sphere != 0 ? "--sphere" : !o.anchor_file.empty() ? "--anchor-file" : !o.fixed_y.empty() ? "--fixed-y"
                         : !o.save_model.empty() ? "--save-model" : !o.project.empty() ? "--project" : nullptr;
-        if (bad) { fprintf(stderr, "--dims 3 does not combine with %s\n", bad); exit(1); }
+        if (bad) { fprintf(stderr, "--dims %d does not combine with %s\n", o.dims, bad); exit(1); }
     }
+    if (o.circle != 0 && o.dims != 1) { fprintf(stderr, "--circle does not combine with --dims %d\n", o.dims); exit(1); }
     if (o.perplexity <= 0) o.perplexity = o.k / 3.f;
-    if (o.h <= 0) o.h = o.sphere != 0 ? 0.28f : o.dims == 3 ? 0.5f : 0.25f;
-    if (o.max_grid <= 0) o.max_grid = o.sphere != 0 ? 512 : o.dims == 3 ? 1024 : 8192;
+    if (o.h <= 0) o.h = o.sphere != 0 ? 0.28f : o.dims == 3 ? 0.5f : o.dims == 1 ? 0.05f : 0.25f;
+    if (o.max_grid <= 0) o.max_grid = o.sphere != 0 ? 512 : o.dims == 3 ? 1024 : o.dims == 1 ? (1 << 22) : 8192;
     if (o.nprobe > 0) o.nprobe = std::max(1, std::min(o.nprobe, 64));
 }
 

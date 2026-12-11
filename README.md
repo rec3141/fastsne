@@ -210,6 +210,28 @@ On 1M fragments (1,250 iterations) 3D at 648^3 gives recall 0.353 and genus puri
 takes about 1 s per iteration. The GPU needs 56 bytes per cell; a 648^3 grid fits a 32 GB GV100 alongside 1M
 points and takes 0.1 s per iteration.
 
+## Line and circle maps (`--dims 1`, `--circle`; CPU build)
+
+`--dims 1` embeds on a line (output `id x`). Repulsion is one 1D FFT convolution with linear splat and gather;
+a 1D grid is cheap, so the defaults are `--h 0.05 --max-grid 4194304` (measured error of the repulsive force about
+0.5%). `--circle R|auto` embeds on a circle of radius R (auto: circumference N/5; output `id angle` in degrees): the
+kernel acts on chord distance, so it depends only on the angle between two points and the repulsion is an exact
+periodic 1D FFT, with no padding. The circle starts all points in a small arc, as the line does, and grows until
+its ends meet. Neither combines with `--sphere`, `--anchor-file`, `--fixed-y`, `--save-model` or `--project`.
+`--init random` (CPU build, line / plane / 3D / circle) starts from seeded Gaussian noise instead of the leading PCs.
+
+```
+python3 tools/shred_tnf.py --len 10000 --step 1000 --k 5 genome.fna.gz > shreds.tsv     # or --cov 30 for reads
+./fastsne_cpu -i shreds.tsv -o line.tsv --dims 1          # or --circle auto
+```
+
+On shreds of finished genomes (`tools/shred_tnf.py`: overlapping windows or simulated reads, canonical 4- or 5-mer
+counts) a line map puts overlapping pieces in genome order over stretches of tens of kb (NG50 70–112 kb for 20 kb
+windows at 10x and 5-mers) but shuffles the stretches; it does not assemble a genome. A line untangles slowly
+(points cannot pass each other), so long lines need many more iterations than the 2D default, and late
+exaggeration (`--exag` above 1) tears them apart. The write-up, "Can you assemble a genome with t-SNE?", is at
+cryomics.org/reports/tsne-genome-assembly/.
+
 ## How it works
 
 1. Row transform (default `sqrt`; `--transform clr` uses pseudocount = half the smallest nonzero frequency of the row), then PCA to 128 dims (clamped to input D).
