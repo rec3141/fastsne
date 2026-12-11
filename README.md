@@ -212,10 +212,10 @@ points and takes 0.1 s per iteration.
 
 ## How it works
 
-1. CLR transform (pseudocount = half the smallest nonzero frequency of the row, about 0.5 counts), then PCA to 32 dims.
+1. Row transform (default `sqrt`; `--transform clr` uses pseudocount = half the smallest nonzero frequency of the row), then PCA to 128 dims (clamped to input D).
 2. kNN: k-means inverted file (N/1000 clusters, 32 probes), then one NN-descent refinement round. Recall@48 is about 0.87 at 9M.
 3. Perplexity affinities on k=48 (perplexity 16).
-4. Gradient descent (early exaggeration 12 for 250 iterations, then 750 more, lr = N/12).
+4. Gradient descent (early exaggeration 12 for 250 iterations, then 1750 more, lr = N/12).
    - Attraction uses a reverse CSR of the kNN graph, so there are no atomics.
    - Repulsion uses one FFT convolution of the gridded density with 1/(1+r²) and analytic gradient kernels (bilinear splat/gather, h=0.25). Measured error of the repulsive force is 2–3%.
 

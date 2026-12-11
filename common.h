@@ -36,8 +36,8 @@ static double T0 = now();
 struct Opts {
     std::vector<std::string> inputs;
     std::string out = "tsne.tsv";
-    std::string transform = "clr";
-    int pca = 32;
+    std::string transform = "sqrt";
+    int pca = 128;
     int k = 48;
     float perplexity = -1;      // default k/3
     bool uniform = false;
@@ -45,12 +45,12 @@ struct Opts {
     int nprobe = -1;            // -1: 32
     int refine = -1;            // NN-descent rounds (-1: 1)
     int refine_a = 16;          // neighbours (and their neighbours) tried per round
-    int iters = 750;
+    int iters = 1750;
     int ee_iters = 250;
     float ee = 12.f;
     float exag = 1.f;           // exaggeration after the early phase
     float lr = -1;              // default N/ee
-    float h = -1;               // grid spacing in embedding units (0.25; sphere and 3D 0.5)
+    float h = -1;               // grid spacing in embedding units (0.25; sphere 0.28, 3D 0.5)
     int max_grid = -1;          // max padded FFT size (8192; sphere 512, 3D 1024, per axis)
     float sphere = 0;           // embed on a sphere of this radius (0 = plane, -1 = auto)
     int dims = 2;               // embedding dimensions: 2 (plane) or 3 (free 3D)
@@ -511,18 +511,18 @@ static void usage() {
     fprintf(stderr,
         "fastsne -i input.tsv [-i more.tsv | -i @filelist] -o out.tsv [options]\n"
         "  input rows: id<TAB>v1<TAB>v2... (header lines are skipped)\n"
-        "  --transform clr|sqrt|none   per-row transform (clr)\n"
-        "  --pca N            PCA dimensions (32; 8..128 on the GPU)\n"
+        "  --transform clr|sqrt|none   per-row transform (sqrt)\n"
+        "  --pca N            PCA dimensions (128; 8..128 on the GPU)\n"
         "  --k N              neighbours (48; 16,32,48,64,96)\n"
         "  --perplexity P     (k/3)    --uniform   uniform kNN affinities\n"
         "  --clusters N --nprobe N     kNN inverted file (N/1000, 32)\n"
         "  --refine R --refine-a A     NN-descent rounds over A x A neighbours of neighbours (1, 16)\n"
-        "  --iters N --ee-iters N --ee X  (750, 250, 12)\n"
+        "  --iters N --ee-iters N --ee X  (1750, 250, 12)\n"
         "  --exag X           exaggeration after the early phase (1)\n"
         "  --lr X             learning rate (N/12)\n"
         "  --h X              repulsion grid spacing (0.25)   --max-grid N (8192)\n"
         "  --sphere R|auto    embed on a sphere of radius R (auto = sqrt(N)/12); output id lon lat (degrees).\n"
-        "                     Defaults change to --h 0.5 --max-grid 512 (padded 3D FFT per axis; a 512^3 grid\n"
+        "                     Defaults change to --h 0.28 --max-grid 512 (padded 3D FFT per axis; a 512^3 grid\n"
         "                     needs 3.8 GB of RAM on the CPU, 7.5 GB on the GPU)\n"
         "  --dims 3           free 3D embedding; output id x y z. Defaults change to --h 0.5 --max-grid 1024 (padded\n"
         "                     3D FFT per axis, fixed for the run; h grows with the extent once the map outgrows the\n"
@@ -615,7 +615,7 @@ static void parse_args(int argc, char** argv, Opts& o) {
         if (bad) { fprintf(stderr, "--dims 3 does not combine with %s\n", bad); exit(1); }
     }
     if (o.perplexity <= 0) o.perplexity = o.k / 3.f;
-    if (o.h <= 0) o.h = o.sphere != 0 || o.dims == 3 ? 0.5f : 0.25f;
+    if (o.h <= 0) o.h = o.sphere != 0 ? 0.28f : o.dims == 3 ? 0.5f : 0.25f;
     if (o.max_grid <= 0) o.max_grid = o.sphere != 0 ? 512 : o.dims == 3 ? 1024 : 8192;
     if (o.nprobe > 0) o.nprobe = std::max(1, std::min(o.nprobe, 64));
 }
