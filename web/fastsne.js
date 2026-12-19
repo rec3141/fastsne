@@ -26,7 +26,7 @@ function fastsneEngine(scope, role) {
     nprobe: 32, refine: 1, refineA: 16, clusterSize: 1000,
     iters: 1750, eeIters: 250, ee: 12, exag: 1, lr: -1, h: 0.25, maxGrid: -1,
     dedup: 0, dedupMargin: 0.3, massMin: 0.02, seed: 1, pcaSample: 0,
-    projK: 16, projPerp: 5, backend: "auto", lag: 0, frameMs: 80, checkGrad: 0, checkKnn: 0,
+    projK: 16, projPerp: 5, backend: "auto", lag: 2, frameMs: 80, checkGrad: 0, checkKnn: 0,
   };
 
   // seeded generator (the native builds use mt19937_64; only the stream differs)
@@ -505,7 +505,7 @@ function fastsneEngine(scope, role) {
   // of the distance, so most candidates stop at the first stage.
   // ---------------------------------------------------------------------------------------------
   function makeScanIndex(X, offs, nc, DP) {
-    const HD = Math.min(DP, DP >= 64 ? 32 : 16);
+    const HD = Math.min(DP, 16);   // first-stage dimensions (a multiple of 4): 8 to 16 was fastest in tests
     const N = offs[nc];
     const Xt = new Float32Array(N * HD);   // per cluster: HD x m, dimension-major
     for (let c = 0; c < nc; c++) {
@@ -520,7 +520,7 @@ function fastsneEngine(scope, role) {
     const { X, Xt, offs, DP, HD } = ix;
     let maxm = 0;
     for (let j = 0; j < np; j++) { const p = probes[c * np + j]; maxm = Math.max(maxm, offs[p + 1] - offs[p]); }
-    const acc = ix.acc && ix.acc.length >= maxm ? ix.acc : (ix.acc = new Float32Array(Math.max(maxm, 1024)));
+    const acc = ix.acc && ix.acc.length >= maxm ? ix.acc : (ix.acc = new Float64Array(Math.max(maxm, 1024)));
     for (let q = qa; q < qb; q++) {
       const qo = q * DP, row = (outBase + q - qa) * K;
       const me = selfBase >= 0 ? selfBase + (q - qa) : -1;
@@ -529,10 +529,17 @@ function fastsneEngine(scope, role) {
       for (let j = 0; j < np; j++) {
         const p = probes[c * np + j], s = offs[p], m = offs[p + 1] - s, b = s * HD;
         if (m === 0) continue;
-        { const q0 = Q[qo]; for (let t = 0; t < m; t++) { const e = q0 - Xt[b + t]; acc[t] = e * e; } }
-        for (let d = 1; d < HD; d++) {
-          const qd = Q[qo + d], bo = b + d * m;
-          for (let t = 0; t < m; t++) { const e = qd - Xt[bo + t]; acc[t] += e * e; }
+        // four dimensions per pass over the block
+        for (let d = 0; d < HD; d += 4) {
+          const q0 = Q[qo + d], q1 = Q[qo + d + 1], q2 = Q[qo + d + 2], q3 = Q[qo + d + 3];
+          const b0 = b + d * m, b1 = b0 + m, b2 = b1 + m, b3 = b2 + m;
+          if (d === 0) for (let t = 0; t < m; t++) {
+            const e0 = q0 - Xt[b0 + t], e1 = q1 - Xt[b1 + t], e2 = q2 - Xt[b2 + t], e3 = q3 - Xt[b3 + t];
+            acc[t] = e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3;
+          } else for (let t = 0; t < m; t++) {
+            const e0 = q0 - Xt[b0 + t], e1 = q1 - Xt[b1 + t], e2 = q2 - Xt[b2 + t], e3 = q3 - Xt[b3 + t];
+            acc[t] += e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3;
+          }
         }
         for (let t = 0; t < m; t++) {
           let dd = acc[t];
@@ -932,6 +939,12 @@ function fastsneEngine(scope, role) {
         this.w = [0, 1, 2].map(() => [new Float64Array(P * H), new Float64Array(P * H)]);
         this.out = [0, 1, 2].map(() => new Float32Array((G + 1) * (G + 1)));
         this.tr = new Float64Array(P); this.ti = new Float64Array(P);
+        // columns are transformed CB at a time: a block is gathered row by row (contiguous reads), so the
+        // row-major arrays are walked once per block instead of once per column
+        const CB = this.CB = 16;
+        this.bre = new Float64Array(CB * P); this.bim = new Float64Array(CB * P);
+        this.vre = []; this.vim = [];
+        for (let j = 0; j < CB; j++) { this.vre.push(this.bre.subarray(j * P, (j + 1) * P)); this.vim.push(this.bim.subarray(j * P, (j + 1) * P)); }
         this.h = 0;
       }
       if (h !== this.h) {
@@ -971,27 +984,32 @@ function fastsneEngine(scope, role) {
         for (let c = 0; c < H; c++) { sr[r * H + c] = tr[c]; si[r * H + c] = ti[c]; }
       }
       // columns of the half spectrum, times the kernels; conjugated for the inverse
-      const [w0, w1, w2] = this.w;
-      for (let c = 0; c < H; c++) {
-        tr.fill(0); ti.fill(0);
-        for (let r = 0; r < W; r++) { tr[r] = sr[r * H + c]; ti[r] = si[r * H + c]; }
-        f.run(tr, ti);
+      const [w0, w1, w2] = this.w, CB = this.CB, bre = this.bre, bim = this.bim, vre = this.vre, vim = this.vim;
+      const K0 = this.k0, K1 = this.k1, K2 = this.k2;
+      for (let c0 = 0; c0 < H; c0 += CB) {
+        const nb = Math.min(CB, H - c0);
+        bre.fill(0); bim.fill(0);
+        for (let r = 0; r < W; r++) { const o = r * H + c0; for (let j = 0; j < nb; j++) { bre[j * P + r] = sr[o + j]; bim[j * P + r] = si[o + j]; } }
+        for (let j = 0; j < nb; j++) f.run(vre[j], vim[j]);
         for (let r = 0; r < P; r++) {
-          const rr = r <= P / 2 ? r : P - r, sy = r > P / 2 ? -1 : 1;
-          const a = tr[r], b = ti[r], o = r * H + c, ko = rr * H + c;
-          const k0 = this.k0[ko], k1 = this.k1[ko], k2 = sy * this.k2[ko];
-          w0[0][o] = a * k0; w0[1][o] = -(b * k0);          // conj(S K0)
-          w1[0][o] = -b * k1; w1[1][o] = -(a * k1);         // conj(S i k1)
-          w2[0][o] = -b * k2; w2[1][o] = -(a * k2);
+          const rr = r <= P / 2 ? r : P - r, sy = r > P / 2 ? -1 : 1, o = r * H + c0, ko = rr * H + c0;
+          for (let j = 0; j < nb; j++) {
+            const a = bre[j * P + r], b = bim[j * P + r];
+            const k0 = K0[ko + j], k1 = K1[ko + j], k2 = sy * K2[ko + j];
+            w0[0][o + j] = a * k0; w0[1][o + j] = -(b * k0);          // conj(S K0)
+            w1[0][o + j] = -b * k1; w1[1][o + j] = -(a * k1);         // conj(S i k1)
+            w2[0][o + j] = -b * k2; w2[1][o + j] = -(a * k2);
+          }
         }
       }
       // inverse columns (in place, still conjugated: the transform of conj(x) is conj(ifft(x)) * P)
       for (let k = 0; k < 3; k++) {
         const wr = this.w[k][0], wi = this.w[k][1];
-        for (let c = 0; c < H; c++) {
-          for (let r = 0; r < P; r++) { tr[r] = wr[r * H + c]; ti[r] = wi[r * H + c]; }
-          f.run(tr, ti);
-          for (let r = 0; r < W; r++) { wr[r * H + c] = tr[r]; wi[r * H + c] = ti[r]; }
+        for (let c0 = 0; c0 < H; c0 += CB) {
+          const nb = Math.min(CB, H - c0);
+          for (let r = 0; r < P; r++) { const o = r * H + c0; for (let j = 0; j < nb; j++) { bre[j * P + r] = wr[o + j]; bim[j * P + r] = wi[o + j]; } }
+          for (let j = 0; j < nb; j++) f.run(vre[j], vim[j]);
+          for (let r = 0; r < W; r++) { const o = r * H + c0; for (let j = 0; j < nb; j++) { wr[o + j] = bre[j * P + r]; wi[o + j] = bim[j * P + r]; } }
         }
       }
       // inverse rows: T[r, P - c] = conj(T[r, c]) for a real output; here everything is conjugated once more.
@@ -1275,14 +1293,17 @@ struct OP {
   dst[r * p.P + c] = vec4f(v, 0.0, 0.0, 0.0);
 }`,
     // One Stockham pass (radix 4, 2 or 3; see FFT1) along one axis, out of place, no bit reversal. Each element
-    // holds two complex numbers, transformed together.
+    // holds two complex numbers, transformed together. Lines are independent, so a transform whose input is
+    // zero beyond row G (the density) runs its row passes on those rows only, and one whose output is needed up
+    // to column G (the field) runs its column passes on those columns only: a quarter less work each.
     fft: `
-struct FP { P: u32, axis: u32, s: u32, n: u32, radix: u32, x0: u32, x1: u32, x2: u32 };
+struct FP { P: u32, axis: u32, s: u32, n: u32, radix: u32, nz: u32, x1: u32, x2: u32 };
 @group(0) @binding(0) var<uniform> f: FP;
 @group(0) @binding(1) var<storage, read> src: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> dst: array<vec4f>;
 @group(0) @binding(3) var<storage, read> tw: array<vec2f>;
-fn at(line: u32, t: u32) -> u32 { return select(t * f.P + line, line * f.P + t, f.axis == 0u); }
+// element t of a line; elements from nz on count as zero (lines of the density that were never transformed)
+fn at(line: u32, t: u32) -> vec4f { return select(vec4f(0.0), src[select(t * f.P + line, line * f.P + t, f.axis == 0u)], t < f.nz); }
 fn cm(a: vec4f, w: vec2f) -> vec4f { return vec4f(a.x * w.x - a.y * w.y, a.x * w.y + a.y * w.x, a.z * w.x - a.w * w.y, a.z * w.y + a.w * w.x); }
 fn mj(a: vec4f) -> vec4f { return vec4f(-a.y, a.x, -a.w, a.z); }
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3u) {
@@ -1292,18 +1313,18 @@ fn mj(a: vec4f) -> vec4f { return vec4f(-a.y, a.x, -a.w, a.z); }
   var res: vec4f;
   if (f.radix == 4u) {
     let pp = Q >> 2u; let rr = Q & 3u; let i0 = q + f.s * pp; let st = f.s * (f.n >> 2u); let t = pp * f.s;
-    let a = src[at(line, i0)]; let b = src[at(line, i0 + st)]; let cc = src[at(line, i0 + 2u * st)]; let d = src[at(line, i0 + 3u * st)];
+    let a = at(line, i0); let b = at(line, i0 + st); let cc = at(line, i0 + 2u * st); let d = at(line, i0 + 3u * st);
     if (rr == 0u) { res = (a + cc) + (b + d); }
     else if (rr == 1u) { res = cm((a - cc) - mj(b - d), tw[t]); }
     else if (rr == 2u) { res = cm((a + cc) - (b + d), tw[2u * t]); }
     else { res = cm((a - cc) + mj(b - d), tw[3u * t]); }
   } else if (f.radix == 2u) {
     let pp = Q >> 1u; let rr = Q & 1u; let i0 = q + f.s * pp; let st = f.s * (f.n >> 1u);
-    let a = src[at(line, i0)]; let b = src[at(line, i0 + st)];
+    let a = at(line, i0); let b = at(line, i0 + st);
     if (rr == 0u) { res = a + b; } else { res = cm(a - b, tw[pp * f.s]); }
   } else {
     let pp = Q / 3u; let rr = Q % 3u; let i0 = q + f.s * pp; let st = f.s * (f.n / 3u); let t = pp * f.s;
-    let a = src[at(line, i0)]; let b = src[at(line, i0 + st)]; let cc = src[at(line, i0 + 2u * st)];
+    let a = at(line, i0); let b = at(line, i0 + st); let cc = at(line, i0 + 2u * st);
     let sm = -0.5 * (b + cc); let df = 0.8660254037844386 * mj(b - cc);   // w = exp(-2 pi i / 3): w b + w^2 c = sm - df
     if (rr == 0u) { res = a + b + cc; }
     else if (rr == 1u) { res = cm(a + sm - df, tw[t]); }
@@ -1751,19 +1772,28 @@ const DPV = ${dpv}u;
       for (let t = 0; t < P; t++) { tw[2 * t] = Math.cos(2 * Math.PI * t / P); tw[2 * t + 1] = -Math.sin(2 * Math.PI * t / P); }
       f.tw = this.upload(tw);
       f.passes = [];
+      const G1 = P / 2 + 1;   // rows / columns of the density and of the field that is read back
+      f.L8 = Math.ceil(G1 / 8);
       for (let axis = 0; axis < 2; axis++) {
-        for (const { r, n, s } of fftPasses(P)) {
-          const u = this.uniform(32);
-          this.q.writeBuffer(u, 0, new Uint32Array([P, axis, s, n, r, 0, 0, 0]));
-          const i = f.passes.length;
-          f.passes.push({ u, ab: this.bind(pipes.fft, [u, f.A, f.B, f.tw]), ba: this.bind(pipes.fft, [u, f.B, f.A, f.tw]), odd: i & 1 });
+        const list = fftPasses(P);
+        for (let j = 0; j < list.length; j++) {
+          const { r, n, s } = list[j], i = f.passes.length, ps = { axis, odd: i & 1, us: [] };
+          const mk = nz => {
+            const u = this.uniform(32); ps.us.push(u);
+            this.q.writeBuffer(u, 0, new Uint32Array([P, axis, s, n, r, nz, 0, 0]));
+            return { ab: this.bind(pipes.fft, [u, f.A, f.B, f.tw]), ba: this.bind(pipes.fft, [u, f.B, f.A, f.tw]) };
+          };
+          ps.full = mk(P);
+          // first column pass after row passes that ran on rows < 8 * L8 only: rows from G + 1 on read as zero
+          ps.masked = axis === 1 && j === 0 ? mk(G1) : ps.full;
+          f.passes.push(ps);
         }
       }
       if (f.passes.length & 1) throw new Error("odd number of FFT passes");
       f.ku = [0, 1, 2].map(() => this.uniform(32));
       f.kfill = f.ku.map(u => this.bind(pipes.kfill, [u, f.A]));
       f.kstore = f.ku.map(u => this.bind(pipes.kstore, [u, f.A, f.ktab]));
-      f.destroy = () => { for (const b of [f.A, f.B, f.ktab, f.tw, ...f.ku, ...f.passes.map(p => p.u)]) b.destroy(); };
+      f.destroy = () => { for (const b of [f.A, f.B, f.ktab, f.tw, ...f.ku, ...f.passes.flatMap(p => p.us)]) b.destroy(); };
       void dev;
       return f;
     }
@@ -1806,9 +1836,17 @@ const DPV = ${dpv}u;
         ps.setPipeline(pl.bbox1); ps.setBindGroup(0, bg.bbox1); ps.dispatchWorkgroups(ws);
         ps.setPipeline(pl.bbox2); ps.setBindGroup(0, bg.bbox2); ps.dispatchWorkgroups(1);
       };
-      const fftPasses = (ps, f, fromA) => {
+      // mode 0: all lines; 1: forward transform of the density (input rows > G are zero); 2: transform whose
+      // output is read at columns <= G only
+      const fftRun = (ps, f, fromA, mode) => {
         ps.setPipeline(pl.fft);
-        for (const p of f.passes) { ps.setBindGroup(0, (p.odd ? !fromA : fromA) ? p.ab : p.ba); ps.dispatchWorkgroups(f.W8, f.W8); }
+        for (const p of f.passes) {
+          const bgs = mode === 1 ? p.masked : p.full;
+          ps.setBindGroup(0, (p.odd ? !fromA : fromA) ? bgs.ab : bgs.ba);
+          if (mode === 1 && p.axis === 0) ps.dispatchWorkgroups(f.W8, f.L8);
+          else if (mode === 2 && p.axis === 1) ps.dispatchWorkgroups(f.L8, f.W8);
+          else ps.dispatchWorkgroups(f.W8, f.W8);
+        }
       };
       const readRed = async rb => {
         await rb.mapAsync(GPUMapMode.READ);
@@ -1844,12 +1882,25 @@ const DPV = ${dpv}u;
           const pred = lag ? ext * Math.pow(Math.min(growth, 1.5), inflight.length + 1) * 1.1 : ext;
           gcur = gridFor(pred, o, gcur);
           const { G, h } = gcur, P = 2 * G;
-          const enc = dev.createCommandEncoder();
           let kdirty = false;
           if (!field || field.P !== P) {
-            if (field) field.destroy();
-            field = await this.makeField(P, pl);
-            gbg = null;
+            // a larger grid may not fit in GPU memory: then the largest that did stays, and h grows instead
+            const old = field;
+            dev.pushErrorScope("out-of-memory");
+            let nf = null, err = null;
+            try { nf = await this.makeField(P, pl); } catch (e) { err = e; }
+            const oom = await dev.popErrorScope();
+            if ((oom || err) && old && P > old.P) {
+              if (nf) nf.destroy();
+              o.maxGrid = old.P;
+              LOG(`a ${P} x ${P} grid does not fit on this GPU (${oom ? "out of memory" : err.message}): staying at ${old.P}, h grows instead`);
+              gcur = gridFor(pred, o, null);
+              it--; continue;
+            }
+            if (err) throw err;
+            if (oom) throw new Error("out of GPU memory for the " + P + " x " + P + " grid");
+            if (old) old.destroy();
+            field = nf; gbg = null;
           }
           if ((G + 1) * (G + 1) > gridCells) {
             if (bGrid) bGrid.destroy();
@@ -1869,6 +1920,7 @@ const DPV = ${dpv}u;
               this.q.writeBuffer(field.ku[k], 0, kb);
             }
           }
+          const enc = dev.createCommandEncoder();
           opU.set([N, G, P, d1.stride, nstrip, it === o.eeIters - 1 ? 1 : 0, 0, 0]);
           opF.set([h, scale, ee ? o.ee : o.exag, ee ? 0.5 : 0.8, lr, 1 / (1 + h * h), 1 / (1 + 2 * h * h), 0], 8);
           this.q.writeBuffer(uOP, 0, opData);
@@ -1876,14 +1928,14 @@ const DPV = ${dpv}u;
           let ps = enc.beginComputePass();
           if (kdirty) for (let k = 0; k < 3; k++) {
             ps.setPipeline(pl.kfill); ps.setBindGroup(0, field.kfill[k]); ps.dispatchWorkgroups(field.W8, field.W8);
-            fftPasses(ps, field, true);
+            fftRun(ps, field, true, 0);
             ps.setPipeline(pl.kstore); ps.setBindGroup(0, field.kstore[k]); ps.dispatchWorkgroups(Math.ceil(field.H / 8), Math.ceil(field.H / 8));
           }
           ps.setPipeline(pl.splat); ps.setBindGroup(0, gbg.splat); ps.dispatchWorkgroups(d1.wx, d1.wy);
-          ps.setPipeline(pl.load); ps.setBindGroup(0, gbg.load); ps.dispatchWorkgroups(field.W8, field.W8);
-          fftPasses(ps, field, true);
+          ps.setPipeline(pl.load); ps.setBindGroup(0, gbg.load); ps.dispatchWorkgroups(field.W8, field.L8);
+          fftRun(ps, field, true, 1);
           ps.setPipeline(pl.mul); ps.setBindGroup(0, gbg.mul); ps.dispatchWorkgroups(field.W8, field.W8);
-          fftPasses(ps, field, false);
+          fftRun(ps, field, false, 2);
           ps.setPipeline(pl.force); ps.setBindGroup(0, gbg.force); ps.dispatchWorkgroups(d1.wx, d1.wy);
           ps.setPipeline(pl.zsum1); ps.setBindGroup(0, bg.zsum1); ps.dispatchWorkgroups(ws);
           ps.setPipeline(pl.zsum2); ps.setBindGroup(0, bg.zsum2); ps.dispatchWorkgroups(1);
@@ -2205,12 +2257,13 @@ const DPV = ${dpv}u;
     try {
       if (m.type === "cancel") { S.cancel = true; if (S.helpers) { S.helpers.stop(); S.helpers = null; } return; }
       if (m.type === "id") { post({ type: "id", i: m.i, id: idOf(m.i), nn: S.pts && S.pts.nn ? S.pts.nn[m.i] : NaN }); return; }
+      // only peeks at the files, so it is answered during a run too (a drop then offers to restart)
+      if (m.type === "classify") { post({ type: "classified", token: m.token, kinds: await Promise.all(m.files.map(classify)) }); return; }
       // everything else runs one at a time
       chain = chain.then(async () => {
         S.busy = true;
         try {
-          if (m.type === "classify") post({ type: "classified", token: m.token, kinds: await Promise.all(m.files.map(classify)) });
-          else if (m.type === "probe") { const g = await getGpu(Object.assign({}, DEFAULTS, m.opts)); post({ type: "status", backend: g ? "WebGPU: " + g.name : "CPU (no WebGPU adapter)", gpu: !!g }); }
+          if (m.type === "probe") { const g = await getGpu(Object.assign({}, DEFAULTS, m.opts)); post({ type: "status", backend: g ? "WebGPU: " + g.name : "CPU (no WebGPU adapter)", gpu: !!g }); }
           else if (m.type === "build") { await build(m.files, m.opts); post({ type: "done", what: "build", run: m.run }); }
           else if (m.type === "place") { await place(m.files, m.opts); post({ type: "done", what: "place", run: m.run }); }
           else if (m.type === "model") { await loadModel(m.file); post({ type: "done", what: "model", run: m.run }); }

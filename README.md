@@ -116,6 +116,38 @@ out of memory still shows the pages it could hold (`&pages=N` caps the number). 
 - Sliders for point size, opacity, unlabelled opacity and how far non-selected points are dimmed.
 - Save PNG.
 
+## In the browser (`web/`, WebGPU with a JavaScript fallback)
+
+`web/index.html` plus `web/fastsne.js` run the whole pipeline client side: nothing is uploaded and there is no
+build step or dependency. Open `index.html` from disk or serve the folder, then drop files on the page.
+
+- Drop one or more feature tables (TSV, `.tsv.gz`, `.fsb` FSB1 / FSB2): they are embedded together as one map,
+  drawn while it optimises.
+- Drop another table once a map exists and the page asks: **place on existing map** (the same placement as
+  `--project`: the map stays as it is, each new row goes where its nearest reference rows are) or **rebuild with
+  all files**. A drop during a run offers to restart with the new file included.
+- Drop a `.model` file written by `--save-model` to place rows on a map made by the native binaries. **Save model**
+  writes the same format, so a map made in the browser works with `--project`. **Save TSV** writes `id x y`.
+- Drop a label file (`id<TAB>value`, fewer than three numeric columns) to colour the points; numeric values are
+  binned on a ramp. Click a legend entry to isolate it, shift-click to add more.
+- Options: transform, PCA dims, k, perplexity, iterations, exaggeration, `--dedup`, seed, GPU or CPU. 2D maps only.
+
+It is the same algorithm as `fastsne_cpu.cpp` (transform, PCA, cluster-probing kNN with one NN-descent round,
+FFT repulsion with the same kernels and grid rules). With WebGPU everything from the kNN scan on runs in compute
+shaders: the density splat uses fixed-point atomics, the FFT is a radix 4 / 2 / 3 Stockham transform that skips
+the zero-padded rows and columns. Without WebGPU (or with Compute set to CPU) a typed-array port runs in workers;
+it gives the same maps but the FFT is slow once the map grows (20k points: 259 s in one thread against 29 s for
+`fastsne_cpu` on 3 threads), so it is for small tables. The PCA coordinates are one GPU buffer, so the PCA dims
+drop automatically when N x dims does not fit the adapter's buffer limit.
+
+Checks. The JavaScript path against `fastsne_cpu` on a 20k x 136 test table: kNN recall 1.000, repulsive-force
+error 1.5 to 2% (the native build's own figure), the same Z / extent trajectory, 10-NN recall of the final map
+0.150 against 0.151. The WebGPU path against the JavaScript path on 3k rows: kNN recall 1.000, the same force
+error and Z trajectory. Placing 5,000 rows on a native model with WebGPU gives the native coordinates to within
+3e-4, and a re-saved model is byte identical. WebGPU has so far only run on Chrome's software adapter, so it is
+checked for correctness but there are no timings yet.
+`?iters=500&maxGrid=512` style URL parameters set any option.
+
 ## Sample + project (more points than fit in memory)
 
 All of out_dana_bc (903 barcodes with TNF, 173.5M reads; GV100, 62 GB host RAM): `--sample 0.16` keeps each read

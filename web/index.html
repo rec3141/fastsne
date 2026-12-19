@@ -439,8 +439,9 @@ function options() {
   const o = { transform: $("o_transform").value, pca: num("o_pca", 128), k: num("o_k", 48), perplexity: num("o_perplexity", -1),
     iters: num("o_iters", 1750), eeIters: num("o_eeIters", 250), exag: num("o_exag", 1), dedup: num("o_dedup", 0), seed: num("o_seed", 1),
     backend: $("o_backend").value };
-  // ?lag=2&maxGrid=2048&checkGrad=200 ... pass through for testing
-  for (const k of ["lag", "maxGrid", "checkGrad", "checkKnn", "nprobe", "refine", "h", "lr", "frameMs", "projK", "projPerp"]) if (params.has(k)) o[k] = +params.get(k);
+  // any numeric engine option can also be given in the URL (?maxGrid=2048&checkGrad=200&lag=0), which wins
+  for (const [k, v] of params) if (k !== "thread" && k !== "backend" && k !== "transform" && v !== "" && isFinite(+v)) o[k] = +v;
+  if (params.has("transform")) o.transform = params.get("transform");
   if (params.has("backend")) o.backend = params.get("backend");
   return o;
 }
