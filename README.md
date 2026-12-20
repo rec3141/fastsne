@@ -121,8 +121,17 @@ out of memory still shows the pages it could hold (`&pages=N` caps the number). 
 `web/index.html` plus `web/fastsne.js` run the whole pipeline client side: nothing is uploaded and there is no
 build step or dependency. Open `index.html` from disk or serve the folder, then drop files on the page.
 
-- Drop one or more feature tables (TSV, `.tsv.gz`, `.fsb` FSB1 / FSB2): they are embedded together as one map,
-  drawn while it optimises.
+- Drop one or more feature tables (TSV, `.fsb` FSB1 / FSB2) or reads (FASTQ, FASTA), gzipped or not: they are
+  embedded together as one map, drawn while it optimises.
+- Reads are counted into canonical k-mers in the browser, one row per read (k = 4: 136 columns, in the column
+  order of `tools/shred_tnf.py`; reads under 1000 bp are left out; both are options). Placing reads on a map uses
+  the k of the map's table, so reads can go on a map built from a TNF table. `.gz` is inflated by the page
+  itself, so files of several gzip members (`cat *.fastq.gz`, bgzip) are read to the end.
+- **Watch folder** (Chrome, Edge), or drop a folder: its tables and reads build the map, and files that appear
+  later in it or its subfolders are added as they arrive, e.g. a `fastq_pass` folder during a run. A file is taken
+  once it has stopped changing, so one that is still being written waits. New files are placed on the map, or the
+  map is built again, every time or each time the placed rows outnumber the rows it was built from. With files
+  from several subfolders (barcodes) there is a `folder` colouring. Firefox and Safari read a dropped folder once.
 - Drop another table once a map exists and the page asks: **place on existing map** (the same placement as
   `--project`: the map stays as it is, each new row goes where its nearest reference rows are) or **rebuild with
   all files**. A drop during a run offers to restart with the new file included.
@@ -130,7 +139,8 @@ build step or dependency. Open `index.html` from disk or serve the folder, then 
   writes the same format, so a map made in the browser works with `--project`. **Save TSV** writes `id x y`.
 - Drop a label file (`id<TAB>value`, fewer than three numeric columns) to colour the points; numeric values are
   binned on a ramp. Click a legend entry to isolate it, shift-click to add more.
-- Options: transform, PCA dims, k, perplexity, iterations, exaggeration, `--dedup`, seed, GPU or CPU. 2D maps only.
+- Options: transform, PCA dims, k, perplexity, iterations, exaggeration, `--dedup`, seed, k-mer length, minimum
+  read length, GPU or CPU. 2D maps only.
 
 It is the same algorithm as `fastsne_cpu.cpp` (transform, PCA, cluster-probing kNN with one NN-descent round,
 FFT repulsion with the same kernels and grid rules). With WebGPU everything from the kNN scan on runs in compute
@@ -145,7 +155,11 @@ error 1.5 to 2% (the native build's own figure), the same Z / extent trajectory,
 0.150 against 0.151. The WebGPU path against the JavaScript path on 3k rows: kNN recall 1.000, the same force
 error and Z trajectory. Placing 5,000 rows on a native model with WebGPU gives the native coordinates to within
 3e-4, and a re-saved model is byte identical. WebGPU has so far only run on Chrome's software adapter, so it is
-checked for correctness but there are no timings yet.
+checked for correctness but there are no timings yet. Read import: the k-mer counts of 6,000 simulated reads
+(FASTQ, FASTQ of several gzip members, CRLF, wrapped FASTA; k = 4 and 5) equal counts made with
+`shred_tnf.py`'s column map, and the gunzip gives zlib's output for single, concatenated, stored, fixed and
+dynamic streams fed in pieces down to 7 bytes. It inflates about 100 MB/s; a `.fastq.gz` is read at about 40 MB/s
+of compressed input.
 `?iters=500&maxGrid=512` style URL parameters set any option.
 
 ## Sample + project (more points than fit in memory)
