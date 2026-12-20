@@ -1,6 +1,8 @@
 // fastsne for the browser: the fastsne pipeline (transform, PCA, inverted-file kNN + one NN-descent round,
 // perplexity affinities, FFT-accelerated t-SNE, placement of new points on an existing map) on the client.
 //
+// Inputs are tables (TSV, FSB) or reads (FASTQ, FASTA, counted into canonical k-mers here), gzipped or not.
+//
 // The whole engine is one function so that the page can start it in a worker made from its own source (which
 // also works from file://), start more copies as helpers for the CPU kNN scan, and so that Node can load it for
 // tests. The heavy stages have two implementations:
@@ -27,6 +29,7 @@ function fastsneEngine(scope, role) {
     iters: 1750, eeIters: 250, ee: 12, exag: 1, lr: -1, h: 0.25, maxGrid: -1,
     dedup: 0, dedupMargin: 0.3, massMin: 0.02, seed: 1, pcaSample: 0,
     projK: 16, projPerp: 5, backend: "auto", lag: 2, frameMs: 80, checkGrad: 0, checkKnn: 0,
+    kmer: 4, minLen: 1000,     // FASTQ / FASTA input: k-mer length, shortest read kept
   };
 
   // seeded generator (the native builds use mt19937_64; only the stream differs)
@@ -42,19 +45,319 @@ function fastsneEngine(scope, role) {
   const randInt = (r, n) => Math.floor(r() / 4294967296 * n);
 
   // ---------------------------------------------------------------------------------------------
-  // Reading: TSV rows id<TAB>v1<TAB>v2... (header lines skipped; .gz through DecompressionStream) and FSB1 /
-  // FSB2 binary tables
+  // Reading: TSV rows id<TAB>v1<TAB>v2... (header lines skipped), FSB1 / FSB2 binary tables, and FASTQ / FASTA
+  // sequences (counted into canonical k-mers, one row per read); text inputs may be gzipped
   // ---------------------------------------------------------------------------------------------
   const POW10 = new Float64Array(700);
   for (let i = 0; i < 700; i++) POW10[i] = Math.pow(10, i - 350);
 
-  async function* fileChunks(file, unit) {
-    if (/\.gz$/i.test(file.name || "")) {
-      const rd = file.stream().pipeThrough(new DecompressionStream("gzip")).getReader();
-      for (;;) { const { done, value } = await rd.read(); if (done) break; yield value; }
-    } else {
-      for (let s = 0; s < file.size; s += unit) yield new Uint8Array(await file.slice(s, Math.min(file.size, s + unit)).arrayBuffer());
+  // Streaming gunzip in plain JS. DecompressionStream stops with an error after the first gzip member, and
+  // nanopore FASTQ is routinely many members (cat *.fastq.gz, bgzip), so every member is inflated here. A deflate
+  // block that runs out of input is rolled back and decoded again once more bytes have arrived.
+  const LBASE = new Uint16Array([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]);
+  const LEXT = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]);
+  const DBASE = new Uint16Array([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]);
+  const DEXT = new Uint8Array([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]);
+  const CLORD = new Uint8Array([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
+
+  // Decoding table of a canonical Huffman code: tab[next TB bits] = symbol << 4 | length for codes of up to TB
+  // bits, 0 for longer ones (those are decoded bit by bit from cnt / syms)
+  function huff(lens, n, TB) {
+    const cnt = new Uint16Array(16), offs = new Uint16Array(16), syms = new Uint16Array(n), tab = new Int32Array(1 << TB);
+    for (let i = 0; i < n; i++) cnt[lens[i]]++;
+    cnt[0] = 0;
+    for (let l = 1; l < 16; l++) offs[l] = offs[l - 1] + cnt[l - 1];
+    for (let i = 0; i < n; i++) if (lens[i]) syms[offs[lens[i]]++] = i;
+    let code = 0, si = 0;
+    for (let l = 1; l <= TB; l++) {
+      for (let j = 0; j < cnt[l]; j++, code++) {
+        let r = 0;
+        for (let b = 0; b < l; b++) r |= ((code >> b) & 1) << (l - 1 - b);
+        const e = (syms[si++] << 4) | l;
+        for (let t = r; t < (1 << TB); t += 1 << l) tab[t] = e;
+      }
+      code <<= 1;
     }
+    return { tab, cnt, syms, TB };
+  }
+  function slowSym(h, bb) {   // a code longer than the table: symbol << 4 | length, or -1
+    let code = 0, first = 0, index = 0;
+    for (let len = 1; len <= 15; len++) {
+      code |= (bb >>> (len - 1)) & 1;
+      const count = h.cnt[len];
+      if (code - count < first) return (h.syms[index + (code - first)] << 4) | len;
+      index += count; first = (first + count) << 1; code <<= 1;
+    }
+    return -1;
+  }
+  const FIXL = (() => { const l = new Uint8Array(288); l.fill(8, 0, 144); l.fill(9, 144, 256); l.fill(7, 256, 280); l.fill(8, 280, 288); return huff(l, 288, 9); })();
+  const FIXD = huff(new Uint8Array(32).fill(5), 32, 5);
+
+  class Gunzip {
+    constructor() {
+      this.inp = new Uint8Array(0); this.pos = 0; this.bb = 0; this.bc = 0;   // input, and bits taken from it but not used yet
+      this.out = new Uint8Array(1 << 22); this.op = 0;
+      this.state = 0;          // 0 member header, 1 deflate blocks, 2 member trailer, 3 finished
+      this.size = 0;           // bytes of the current member so far
+      this.members = 0; this.truncated = false;
+    }
+    grow(op, need) {
+      const b = new Uint8Array(Math.max(this.out.length * 2, need + 300));
+      b.set(this.out.subarray(0, op));
+      return (this.out = b);
+    }
+    // 0 if the data only looks wrong because the input ran out (zeros were read past its end)
+    bad(pos, bc) { if (pos * 8 - bc > this.inp.length * 8) return 0; throw new Error("corrupt gzip data"); }
+
+    // one deflate block: 0 = needs more input (nothing kept), 1 = done, 2 = done and it was the last of the member
+    block() {
+      const inp = this.inp, end = inp.length;
+      let pos = this.pos, bb = this.bb, bc = this.bc, out = this.out, op = this.op;
+      while (bc < 3) { bb |= inp[pos++] << bc; bc += 8; }
+      const fin = bb & 1, type = (bb >>> 1) & 3;
+      bb >>>= 3; bc -= 3;
+      if (type === 0) {
+        pos -= bc >> 3; bb = 0; bc = 0;     // stored: back to the byte boundary
+        if (end - pos < 4) return 0;
+        const len = inp[pos] | inp[pos + 1] << 8;
+        if ((len ^ (inp[pos + 2] | inp[pos + 3] << 8)) !== 0xffff) throw new Error("corrupt gzip data");
+        pos += 4;
+        if (end - pos < len) return 0;
+        if (op + len > out.length) out = this.grow(op, op + len);
+        out.set(inp.subarray(pos, pos + len), op); op += len; pos += len;
+      } else if (type === 3) return this.bad(pos, bc);
+      else {
+        let lt = FIXL, dt = FIXD;
+        if (type === 2) {
+          while (bc < 14) { bb |= inp[pos++] << bc; bc += 8; }
+          const hlit = (bb & 31) + 257, hdist = ((bb >>> 5) & 31) + 1, hclen = ((bb >>> 10) & 15) + 4, nl = hlit + hdist;
+          bb >>>= 14; bc -= 14;
+          const cl = new Uint8Array(19);
+          for (let i = 0; i < hclen; i++) { while (bc < 3) { bb |= inp[pos++] << bc; bc += 8; } cl[CLORD[i]] = bb & 7; bb >>>= 3; bc -= 3; }
+          const ct = huff(cl, 19, 7).tab, lens = new Uint8Array(nl);
+          for (let i = 0; i < nl;) {
+            while (bc < 14) { bb |= inp[pos++] << bc; bc += 8; }
+            const e = ct[bb & 127];
+            if (!e) return this.bad(pos, bc);
+            bb >>>= e & 15; bc -= e & 15;
+            const sy = e >> 4;
+            if (sy < 16) { lens[i++] = sy; continue; }
+            let rep, v = 0;
+            if (sy === 16) { if (!i) return this.bad(pos, bc); v = lens[i - 1]; rep = 3 + (bb & 3); bb >>>= 2; bc -= 2; }
+            else if (sy === 17) { rep = 3 + (bb & 7); bb >>>= 3; bc -= 3; }
+            else { rep = 11 + (bb & 127); bb >>>= 7; bc -= 7; }
+            if (i + rep > nl) return this.bad(pos, bc);
+            while (rep--) lens[i++] = v;
+            if (pos > end + 8) return 0;
+          }
+          lt = huff(lens.subarray(0, hlit), hlit, 11); dt = huff(lens.subarray(hlit), hdist, 9);
+        }
+        const ltab = lt.tab, dtab = dt.tab, lmask = (1 << lt.TB) - 1, dmask = (1 << dt.TB) - 1, ilim = end + 8;
+        let olim = out.length - 260;
+        for (;;) {
+          if (pos > ilim) return 0;
+          if (op > olim) { out = this.grow(op, op + (1 << 20)); olim = out.length - 260; }
+          while (bc <= 24) { bb |= inp[pos++] << bc; bc += 8; }
+          let e = ltab[bb & lmask];
+          if (!e) { e = slowSym(lt, bb); if (e < 0) return this.bad(pos, bc); }
+          bb >>>= e & 15; bc -= e & 15;
+          let sy = e >> 4;
+          if (sy < 256) { out[op++] = sy; continue; }
+          if (sy === 256) break;
+          sy -= 257;
+          if (sy > 28) return this.bad(pos, bc);
+          let len = LBASE[sy];
+          const le = LEXT[sy];
+          if (le) { len += bb & ((1 << le) - 1); bb >>>= le; bc -= le; }
+          while (bc <= 24) { bb |= inp[pos++] << bc; bc += 8; }
+          e = dtab[bb & dmask];
+          if (!e) { e = slowSym(dt, bb); if (e < 0) return this.bad(pos, bc); }
+          bb >>>= e & 15; bc -= e & 15;
+          sy = e >> 4;
+          if (sy > 29) return this.bad(pos, bc);
+          let dist = DBASE[sy];
+          const de = DEXT[sy];
+          if (de) { while (bc <= 24) { bb |= inp[pos++] << bc; bc += 8; } dist += bb & ((1 << de) - 1); bb >>>= de; bc -= de; }
+          if (dist > op) return this.bad(pos, bc);
+          let src = op - dist;
+          if (len > 16 && dist >= len) { out.copyWithin(op, src, src + len); op += len; }
+          else for (const oe = op + len; op < oe;) out[op++] = out[src++];
+        }
+      }
+      if (pos * 8 - bc > end * 8) return 0;
+      while (pos > end) { pos--; bc -= 8; }          // zeros taken past the end are not input
+      if (fin) { pos -= bc >> 3; bb = 0; bc = 0; }   // the trailer starts on a byte boundary
+      this.size += op - this.op;
+      this.pos = pos; this.bb = bb; this.bc = bc; this.op = op;
+      return fin ? 2 : 1;
+    }
+
+    // More compressed bytes in, the bytes they decode to out: a view that the next call overwrites. `last` marks
+    // the end of the file.
+    push(chunk, last) {
+      if (this.pos < this.inp.length) {
+        const rest = this.inp.subarray(this.pos), b = new Uint8Array(rest.length + chunk.length);
+        b.set(rest); b.set(chunk, rest.length); this.inp = b;
+      } else this.inp = chunk;
+      this.pos = 0;
+      if (this.op > 32768) { this.out.copyWithin(0, this.op - 32768, this.op); this.op = 32768; }   // keep the window
+      const start = this.op;
+      for (;;) {
+        const inp = this.inp, end = inp.length;
+        if (this.state === 0) {
+          let p = this.pos;
+          if (end - p < 10) break;
+          if (inp[p] !== 0x1f || inp[p + 1] !== 0x8b || inp[p + 2] !== 8) {
+            if (!this.members) throw new Error("not a gzip file");
+            this.state = 3; break;                      // padding after the last member
+          }
+          const flg = inp[p + 3];
+          p += 10;
+          if (flg & 4) { if (end - p < 2) break; p += 2 + (inp[p] | inp[p + 1] << 8); }
+          for (const bit of [8, 16]) if (flg & bit) { while (p < end && inp[p]) p++; p++; }
+          if (flg & 2) p += 2;
+          if (p > end) break;
+          this.pos = p; this.bb = 0; this.bc = 0; this.size = 0; this.state = 1;
+        } else if (this.state === 1) {
+          const r = this.block();
+          if (r === 0) break;
+          if (r === 2) this.state = 2;
+        } else if (this.state === 2) {
+          if (end - this.pos < 8) break;
+          const p = this.pos + 4, isize = (inp[p] | inp[p + 1] << 8 | inp[p + 2] << 16 | inp[p + 3] << 24) >>> 0;
+          if (isize !== this.size % 4294967296) throw new Error("corrupt gzip data (length check)");
+          this.pos += 8; this.members++; this.state = 0;
+        } else break;
+      }
+      if (last && this.state !== 3 && !(this.state === 0 && this.pos >= this.inp.length)) this.truncated = true;
+      return this.out.subarray(start, this.op);
+    }
+  }
+
+  // The file's bytes in pieces, gunzipped when it starts with the gzip magic. A piece is only valid until the
+  // next one is asked for. onRead gets the number of file bytes read so far.
+  async function* fileChunks(file, unit, onRead) {
+    const hd = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    const gun = hd[0] === 0x1f && hd[1] === 0x8b ? new Gunzip() : null;
+    if (gun) unit = Math.min(unit, 4 << 20);
+    for (let s = 0; s < file.size; s += unit) {
+      const e = Math.min(file.size, s + unit);
+      const raw = new Uint8Array(await file.slice(s, e).arrayBuffer());
+      if (onRead) onRead(e);
+      if (!gun) yield raw;
+      else { const o = gun.push(raw, e >= file.size); if (o.length) yield o; }
+    }
+    if (gun && gun.truncated) LOG(`${file.name}: the gzip data ends early, kept what was complete`);
+  }
+
+  // Sequences -> canonical k-mer counts. A k-mer and its reverse complement are one column; columns are the
+  // sorted canonical codes (A0 C1 G2 T3, first base most significant), the order of tools/shred_tnf.py: 136
+  // columns for k = 4, 512 for k = 5. k-mers with a base other than ACGT are skipped.
+  const BASE = new Uint8Array(256).fill(4);
+  for (const [c, v] of [["A", 0], ["C", 1], ["G", 2], ["T", 3], ["U", 3]]) { BASE[c.charCodeAt(0)] = v; BASE[c.toLowerCase().charCodeAt(0)] = v; }
+  const kmerCols = {};
+  function canonicalCols(k) {
+    if (kmerCols[k]) return kmerCols[k];
+    if (!(k >= 2 && k <= 6)) throw new Error("k-mer length must be 2 to 6");
+    const n = 1 << (2 * k), canon = new Int32Array(n), rank = new Int32Array(n), col = new Uint16Array(n);
+    for (let c = 0; c < n; c++) {
+      let rc = 0;
+      for (let i = 0; i < k; i++) rc |= (3 - ((c >> (2 * (k - 1 - i))) & 3)) << (2 * i);
+      canon[c] = Math.min(c, rc);
+    }
+    let nf = 0;
+    for (let c = 0; c < n; c++) if (canon[c] === c) rank[c] = nf++;
+    for (let c = 0; c < n; c++) col[c] = rank[canon[c]];
+    return (kmerCols[k] = { k, col, nf, mask: n - 1 });
+  }
+  const kmerOfColumns = D => [2, 3, 4, 5, 6].find(k => canonicalCols(k).nf === D) || 0;
+
+  // 1 FASTQ, 2 FASTA, 0 a table: by the name, else by the first two lines (@ or > header, then letters only)
+  function seqKind(name, buf) {
+    const base = (name || "").replace(/\.(gz|bgz)$/i, "");
+    if (/\.(fastq|fq)$/i.test(base)) return 1;
+    if (/\.(fasta|fa|fna|ffn|fas)$/i.test(base)) return 2;
+    if (/\.(tsv|txt|tab|fsb)$/i.test(base)) return 0;
+    const c = buf[0];
+    if (c !== 64 && c !== 62) return 0;
+    const e = buf.indexOf(10);
+    if (e < 0) return 0;
+    let n = 0;
+    for (let i = e + 1; i < buf.length && buf[i] !== 10 && buf[i] !== 13; i++, n++) {
+      const b = buf[i] & 0xDF;
+      if ((b < 65 || b > 90) && buf[i] !== 42 && buf[i] !== 45) return 0;
+    }
+    return n ? (c === 64 ? 1 : 2) : 0;
+  }
+
+  function seqState(kind, k, minLen) {
+    const cols = canonicalCols(k);
+    return { fastq: kind === 1, cols, cnt: new Int32Array(cols.nf), minLen, phase: 0, open: false, code: 0, run: 0, len: 0,
+      id: new Uint8Array(256), idn: 0, reads: 0, short: 0, bad: 0 };
+  }
+  // whole lines of buf[0, end) -> rows in st; returns the bytes consumed. FASTQ records are four lines; a FASTA
+  // record runs to the next header, so its counts carry over between calls.
+  function parseSeq(buf, end, last, st) {
+    const q = st.seq, col = q.cols.col, mask = q.cols.mask, k = q.cols.k, nf = q.cols.nf, cnt = q.cnt;
+    let p = 0, code = q.code, run = q.run;
+    const setId = (a, b) => {
+      let e = a;
+      while (e < b && buf[e] !== 32 && buf[e] !== 9) e++;
+      if (e - a > q.id.length) q.id = new Uint8Array(2 * (e - a));
+      q.id.set(buf.subarray(a, e)); q.idn = e - a;
+    };
+    const emit = () => {
+      q.reads++;
+      let nk = 0;
+      if (q.len >= q.minLen) for (let j = 0; j < nf; j++) nk += cnt[j];
+      if (nk > 0) {
+        st.vals.need(nf);
+        const a = st.vals.a, o = st.vals.n;
+        for (let j = 0; j < nf; j++) a[o + j] = cnt[j];
+        st.vals.n += nf;
+        st.ids.need(q.idn); st.ids.a.set(q.id.subarray(0, q.idn), st.ids.n); st.ids.n += q.idn;
+        st.idlen.need(1); st.idlen.a[st.idlen.n++] = q.idn;
+        st.rows++;
+      } else q.short++;
+      cnt.fill(0); q.len = 0;
+    };
+    while (p < end) {
+      let le = buf.indexOf(10, p);
+      if (le < 0 || le >= end) { if (!last) break; le = end; }
+      const ls = p;
+      p = le + 1;
+      let lend = le;
+      if (lend > ls && buf[lend - 1] === 13) lend--;
+      let seq = false;
+      if (q.fastq) {
+        if (q.phase === 0) {
+          if (lend === ls) continue;
+          if (buf[ls] !== 64) { q.bad++; continue; }
+          setId(ls + 1, lend); q.phase = 1;
+        } else if (q.phase === 1) { seq = true; run = 0; q.phase = 2; }
+        else if (q.phase === 2) q.phase = 3;
+        else { emit(); q.phase = 0; }
+      } else if (lend > ls) {
+        if (buf[ls] === 62) { if (q.open) emit(); setId(ls + 1, lend); q.open = true; run = 0; }
+        else if (q.open) seq = true;
+        else q.bad++;
+      }
+      if (seq) {
+        for (let i = ls; i < lend; i++) {
+          const c = BASE[buf[i]];
+          if (c > 3) { run = 0; continue; }
+          code = ((code << 2) | c) & mask;
+          if (++run >= k) cnt[col[code]]++;
+        }
+        q.len += lend - ls;
+      }
+    }
+    if (last) {
+      if (q.open) { emit(); q.open = false; }
+      if (q.fastq && q.phase) { q.bad++; q.phase = 0; cnt.fill(0); q.len = 0; }   // the file ends inside a record
+    }
+    q.code = code; q.run = run;
+    return Math.min(p, end);
   }
 
   // Growable typed buffer
@@ -146,38 +449,52 @@ function fastsneEngine(scope, role) {
     st.rows += N;
   }
 
-  // Reads the files into one table: X (N x D, one Float32Array per file), ids, row -> file
-  async function readInputs(files, onProgress) {
-    const total = files.reduce((s, f) => s + f.size, 0);
-    let seen = 0, D = 0, N = 0, bad = 0, idBytes = 0;
+  // Reads the files into one table: X (N x D, one Float32Array per file), ids, row -> file. so: { kmer, minLen }
+  // for sequence files, names: display names (a watched folder gives paths)
+  async function readInputs(files, onProgress, so, names, allowEmpty) {
+    const total = files.reduce((s, f) => s + f.size, 0) || 1;
+    let seen = 0, D = 0, N = 0, bad = 0, idBytes = 0, nseq = 0, reads = 0, short = 0;
     const parts = [];
     for (let fi = 0; fi < files.length; fi++) {
-      const file = files[fi];
-      const st = { D, rows: 0, bad: 0, row: new Float32Array(4096),
+      const file = files[fi], name = (names && names[fi]) || file.name || "file " + (fi + 1);
+      const st = { D, rows: 0, bad: 0, row: new Float32Array(4096), seq: null,
         vals: new Grow(Float32Array, 1 << 16), ids: new Grow(Uint8Array, 1 << 12), idlen: new Grow(Uint32Array, 1 << 10) };
-      if (/\.fsb$/i.test(file.name || "")) { await readFsb(file, st); seen += file.size; }
+      if (/\.fsb$/i.test(file.name || "")) await readFsb(file, st);
       else {
-        let carry = new Uint8Array(0);
-        const gz = /\.gz$/i.test(file.name || "");
-        let got = 0;
-        for await (const ch of fileChunks(file, 16 << 20)) {
+        let carry = new Uint8Array(0), first = true, parse = parseLines;
+        for await (const ch of fileChunks(file, 16 << 20, got => { if (onProgress) onProgress((seen + got) / total); })) {
+          if (first) {
+            first = false;
+            const kind = seqKind(file.name, ch);
+            if (kind) {
+              const k = (so && so.kmer) || DEFAULTS.kmer;
+              st.seq = seqState(kind, k, so && so.minLen >= 0 ? so.minLen : DEFAULTS.minLen);
+              if (st.D && st.D !== st.seq.cols.nf) throw new Error(`${name}: ${k}-mer counts have ${st.seq.cols.nf} columns, the table has ${st.D}`);
+              st.D = st.seq.cols.nf;
+              parse = parseSeq;
+            }
+          }
           let buf = ch;
           if (carry.length) { buf = new Uint8Array(carry.length + ch.length); buf.set(carry); buf.set(ch, carry.length); }
-          const used = parseLines(buf, buf.length, false, st);
+          const used = parse(buf, buf.length, false, st);
           carry = buf.slice(used);
-          got += ch.length;
-          if (onProgress) onProgress((seen + (gz ? Math.min(file.size, got / 4) : got)) / total);
           await tick();
         }
-        if (carry.length) parseLines(carry, carry.length, true, st);
-        seen += file.size;
+        parse(carry, carry.length, true, st);
+        if (st.seq) { nseq++; reads += st.seq.reads; short += st.seq.short; bad += st.seq.bad; }
       }
+      seen += file.size;
       if (onProgress) onProgress(seen / total);
       D = st.D; N += st.rows; bad += st.bad; idBytes += st.ids.n;
       parts.push({ rows: st.rows, vals: st.vals.done(), ids: st.ids.done(), idlen: st.idlen.done() });
     }
-    if (N === 0) throw new Error("no data rows found (expected id<TAB>v1<TAB>v2... or .fsb)");
-    const d = { N, D, bad, chunks: [], cstart: [], ids: new Uint8Array(idBytes), idoff: new Float64Array(N + 1), fileOf: new Uint16Array(N), rowsPerFile: [] };
+    if (nseq) {
+      const ml = so && so.minLen >= 0 ? so.minLen : DEFAULTS.minLen;
+      LOG(`${nseq} sequence file${nseq > 1 ? "s" : ""}: ${reads - short} of ${reads} reads kept (${ml} bp or longer), ${(so && so.kmer) || DEFAULTS.kmer}-mer counts, ${D} columns`);
+      if (N === 0 && reads && !allowEmpty) throw new Error(`all ${reads} reads are shorter than ${ml} bp (Options: Min read length)`);
+    }
+    if (N === 0 && !allowEmpty) throw new Error("no data rows found (expected id<TAB>v1<TAB>v2..., .fsb, FASTQ or FASTA)");
+    const d = { N, D, bad, chunks: [], cstart: [], ids: new Uint8Array(idBytes), idoff: new Float64Array(N + 1), fileOf: new Uint32Array(N), rowsPerFile: [] };
     let r0 = 0, b0 = 0;
     for (let fi = 0; fi < parts.length; fi++) {
       const pt = parts[fi];
@@ -192,28 +509,26 @@ function fastsneEngine(scope, role) {
     return d;
   }
 
-  // What a dropped file is: "model", "features" (a table to embed or place) or "labels" (id<TAB>value[...],
-  // fewer than three numeric columns in the first data line)
+  // What a dropped file is: "model", "features" (a table or sequences to embed or place), "labels"
+  // (id<TAB>value[...], fewer than three numeric columns in the first data line) or "other"
   async function classify(file) {
     const name = file.name || "";
     if (/\.model$/i.test(name)) return "model";
     if (/\.fsb$/i.test(name)) return "features";
-    let buf;
-    if (/\.gz$/i.test(name)) {
-      const rd = file.slice(0, 1 << 20).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
-      try { buf = (await rd.read()).value || new Uint8Array(0); } catch (e) { buf = new Uint8Array(0); }
-      rd.cancel().catch(() => {});
-    } else buf = new Uint8Array(await file.slice(0, 1 << 16).arrayBuffer());
+    let buf = new Uint8Array(await file.slice(0, 1 << 18).arrayBuffer());
+    if (buf[0] === 0x1f && buf[1] === 0x8b) { try { buf = new Gunzip().push(buf, false); } catch (e) { buf = new Uint8Array(0); } }
+    if (seqKind(name, buf)) return "features";
     if (buf.length >= 8 && String.fromCharCode(...buf.subarray(0, 7)) === "FSNEMDL") return "model";
     const lines = new TextDecoder().decode(buf).split("\n").slice(0, 50);
-    let best = 0;
+    let best = 0, tabbed = false;
     for (const l of lines) {
       const f = l.replace(/\r$/, "").split("\t");
       if (f.length < 2) continue;
+      tabbed = true;
       const vals = f.slice(1).join(" ").trim().split(/[ \t]+/);
       if (vals.every(v => v !== "" && isFinite(Number(v)))) best = Math.max(best, vals.length);
     }
-    return best >= 3 ? "features" : "labels";
+    return best >= 3 ? "features" : tabbed ? "labels" : "other";
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -2021,14 +2336,14 @@ const DPV = ${dpv}u;
     post(Object.assign({ type: "points", N: p.N, pos: p.pos.slice(), fileOf: p.fileOf.slice(), kind: p.kind.slice(), files: S.files.slice(), hasModel: !!S.model }, extra || {}));
   }
 
-  async function build(files, opts) {
+  async function build(files, opts, names) {
     const o = Object.assign({}, DEFAULTS, opts || {});
     const st = S; st.cancel = false;
     const gpu = await getGpu(o);
     const tAll = now();
     post({ type: "status", backend: gpu ? "WebGPU: " + gpu.name : "CPU (no WebGPU adapter)" , gpu: !!gpu });
     LOG(`fastsne web: ${gpu ? "WebGPU (" + gpu.name + ")" : "CPU"}; reading ${files.length} file${files.length > 1 ? "s" : ""}, ${fmt(files.reduce((s, f) => s + f.size, 0) / 1e6)} MB`);
-    const d = await readInputs(files, f => post({ type: "progress", stage: "reading", frac: f }));
+    const d = await readInputs(files, f => post({ type: "progress", stage: "reading", frac: f }), o, names);
     const N = d.N, D = d.D;
     LOG(`parsed ${N} rows x ${D} cols (${d.bad} lines skipped)`);
     if (N < 8) throw new Error("need at least 8 rows");
@@ -2045,7 +2360,7 @@ const DPV = ${dpv}u;
     LOG(`transform + PCA done (${DP} dims)`);
     if (st.cancel) throw new Error("cancelled");
     const R = await clusterPoints(Yp, N, DP, o, gpu);
-    S.files = files.map((f, i) => ({ name: f.name || "file " + (i + 1), rows: d.rowsPerFile[i], kind: "reference" }));
+    S.files = files.map((f, i) => ({ name: (names && names[i]) || f.name || "file " + (i + 1), rows: d.rowsPerFile[i], kind: "reference" }));
     S.model = null; S.qix = null;
     S.pts = { N, ids: d.ids, idoff: d.idoff, fileOf: d.fileOf, kind: new Uint8Array(N), pos: new Float32Array(2 * N), nn: null };
     post({ type: "points", N, pos: null, fileOf: d.fileOf.slice(), kind: S.pts.kind.slice(), files: S.files.slice(), hasModel: false, building: true });
@@ -2077,13 +2392,21 @@ const DPV = ${dpv}u;
 
   // new files onto the model: same transform + PCA, nearest reference cluster, kNN against the reference's
   // inverted file, then each point goes to the attraction minimum over its neighbours' positions
-  async function place(files, opts) {
+  async function place(files, opts, names) {
     const o = Object.assign({}, DEFAULTS, opts || {});
     const m = S.model, st = S; st.cancel = false;
     if (!m) throw new Error("no map to place on");
     const gpu = await getGpu(o);
     const t0 = now();
-    const d = await readInputs(files, f => post({ type: "progress", stage: "reading", frac: f }));
+    // sequences are counted with the k of the map's table (136 columns: 4-mers)
+    const d = await readInputs(files, f => post({ type: "progress", stage: "reading", frac: f }), { kmer: kmerOfColumns(m.D) || o.kmer, minLen: o.minLen }, names, true);
+    const fileRows = (f, i) => ({ name: (names && names[i]) || f.name || "file", rows: d.rowsPerFile[i], kind: "placed" });
+    if (d.N === 0) {
+      LOG(`nothing to place: no rows in ${files.length > 1 ? "these files" : (names && names[0]) || files[0].name}`);
+      files.forEach((f, i) => S.files.push(fileRows(f, i)));
+      postPoints({ justPlaced: true });
+      return;
+    }
     if (d.D !== m.D) throw new Error(`input has ${d.D} columns, the map expects ${m.D}`);
     const n = d.N, DP = m.DP, nc = m.nc, K = Math.min(o.projK, m.N);
     LOG(`placing ${n} rows on the map (${m.N} reference points)`);
@@ -2137,11 +2460,11 @@ const DPV = ${dpv}u;
     const cat = (T, a0, a1) => { const r = new T(a0.length + a1.length); r.set(a0); r.set(a1, a0.length); return r; };
     const idoff = new Float64Array(N1 + 1); idoff.set(p.idoff.subarray(0, N0 + 1));
     for (let i = 1; i <= n; i++) idoff[N0 + i] = p.idoff[N0] + d.idoff[i];
-    const fileOf = new Uint16Array(N1); fileOf.set(p.fileOf); for (let i = 0; i < n; i++) fileOf[N0 + i] = f0 + d.fileOf[i];
+    const fileOf = new Uint32Array(N1); fileOf.set(p.fileOf); for (let i = 0; i < n; i++) fileOf[N0 + i] = f0 + d.fileOf[i];
     const kind = new Uint8Array(N1); kind.set(p.kind); kind.fill(1, N0);
     const nnAll = new Float32Array(N1).fill(NaN); if (p.nn) nnAll.set(p.nn); nnAll.set(nn, N0);
     S.pts = { N: N1, ids: cat(Uint8Array, p.ids.subarray(0, p.idoff[N0]), d.ids), idoff, fileOf, kind, pos: cat(Float32Array, p.pos, pos), nn: nnAll };
-    files.forEach((f, i) => S.files.push({ name: f.name || "file", rows: d.rowsPerFile[i], kind: "placed" }));
+    files.forEach((f, i) => S.files.push(fileRows(f, i)));
     postPoints({ justPlaced: true });
     LOG(`placed ${n} points in ${fmt(now() - t0)}s (${fmt(n / (now() - t0), 0)} points/s)`);
   }
@@ -2161,7 +2484,7 @@ const DPV = ${dpv}u;
     S.model = { N, D, DP, nc, mode, mu, Vp, C, offs, X, Y, perm: null, probes: null, np: 0 };
     S.qix = null;
     S.files = [{ name: file.name, rows: N, kind: "reference" }];
-    S.pts = { N, ids: new Uint8Array(0), idoff: new Float64Array(N + 1), fileOf: new Uint16Array(N), kind: new Uint8Array(N), pos: Y.slice(), nn: null };
+    S.pts = { N, ids: new Uint8Array(0), idoff: new Float64Array(N + 1), fileOf: new Uint32Array(N), kind: new Uint8Array(N), pos: Y.slice(), nn: null };
     LOG(`model: ${N} reference points, ${D} -> ${DP} dims, ${nc} clusters`);
     postPoints();
   }
@@ -2264,8 +2587,8 @@ const DPV = ${dpv}u;
         S.busy = true;
         try {
           if (m.type === "probe") { const g = await getGpu(Object.assign({}, DEFAULTS, m.opts)); post({ type: "status", backend: g ? "WebGPU: " + g.name : "CPU (no WebGPU adapter)", gpu: !!g }); }
-          else if (m.type === "build") { await build(m.files, m.opts); post({ type: "done", what: "build", run: m.run }); }
-          else if (m.type === "place") { await place(m.files, m.opts); post({ type: "done", what: "place", run: m.run }); }
+          else if (m.type === "build") { await build(m.files, m.opts, m.names); post({ type: "done", what: "build", run: m.run }); }
+          else if (m.type === "place") { await place(m.files, m.opts, m.names); post({ type: "done", what: "place", run: m.run }); }
           else if (m.type === "model") { await loadModel(m.file); post({ type: "done", what: "model", run: m.run }); }
           else if (m.type === "labels") await labels(m.file);
           else if (m.type === "export") post({ type: "blob", name: m.what === "model" ? "fastsne.model" : "tsne.tsv", blob: m.what === "model" ? modelBlob() : tsvBlob() });
@@ -2283,7 +2606,7 @@ const DPV = ${dpv}u;
     scope.onmessage = e => handle(e.data);
   }
 
-  return { DEFAULTS, readInputs, classify, transformRows, transformPca, symEigen, jacobiEigen, clusterPoints, buildProbes, makeScanIndex,
+  return { DEFAULTS, Gunzip, canonicalCols, fileChunks, seqKind, readInputs, classify, transformRows, transformPca, symEigen, jacobiEigen, clusterPoints, buildProbes, makeScanIndex,
     scanCluster, refineRange, knnCpu, checkKnn, perplexityRow, affinities, mergedGraph, FFT1, fftPasses, fftSize, FieldCPU, gridFor, runTsneCpu, checkGrad,
     placePoint, rng32, GPU, WGSL, build, place, labels, loadModel, modelBlob, tsvBlob, handle, state: S,
     setPost: f => { post = f; }, setHelperSrc: s => { helperSrc = s; } };

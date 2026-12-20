@@ -42,6 +42,12 @@
   .file .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .file .ct { color: var(--muted); font-variant-numeric: tabular-nums; }
   .file .tag { color: var(--accent); margin-left: 6px; font-size: 11px; }
+  #watch { margin: 6px 0 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+  #watch .top { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
+  #watch .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #watch .nm::before { content: "●"; color: var(--accent); margin-right: 6px; animation: pulse 2s infinite; }
+  @keyframes pulse { 50% { opacity: 0.25; } }
+  #watch button { padding: 2px 8px; }
   #bar { height: 4px; background: #0f131b; border-radius: 2px; overflow: hidden; margin-top: 8px; }
   #bar > div { height: 100%; width: 0; background: var(--accent); transition: width 0.1s linear; }
   #cats { max-height: 38vh; overflow-y: auto; margin: 6px -12px 0; }
@@ -74,13 +80,15 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="drop"><div><b>fastsne</b><br>Drop one or more tables here (<code>id&lt;TAB&gt;v1&lt;TAB&gt;v2…</code> as <code>.tsv</code>, <code>.tsv.gz</code> or <code>.fsb</code>).<br>
+<div id="drop"><div><b>fastsne</b><br>Drop tables (<code>id&lt;TAB&gt;v1&lt;TAB&gt;v2…</code> as <code>.tsv</code> or <code>.fsb</code>) or reads
+  (<code>.fastq</code>, <code>.fasta</code>) here, gzipped or not, or a folder to watch for new files.<br>
   Everything runs in this browser; nothing is uploaded.<br><br>
-  With a map on screen, drop another table to place it on the map or to rebuild with it,<br>
+  With a map on screen, drop another file to place it on the map or to rebuild with it,<br>
   an <code>id&lt;TAB&gt;label</code> file to colour the points, or a <code>.model</code> from the native builds.</div></div>
 <div id="panel">
   <div class="head">
     <h1>fastsne</h1>
+    <button id="watchBtn" hidden title="Pick a folder: its tables and reads are mapped, and files that appear later are added as they arrive">Watch folder</button>
     <label class="filebtn">Add files<input id="file" type="file" multiple hidden></label>
     <button id="fold" title="Collapse panel">–</button>
   </div>
@@ -88,6 +96,11 @@
     <div class="sec">
       <div id="backend">checking for WebGPU…</div>
       <div id="files"></div>
+      <div id="watch" hidden>
+        <div class="top"><span class="nm" id="watchName"></span><button id="watchStop">Stop watching</button></div>
+        <label class="pick">New files <select id="watchPolicy"><option value="place">place on the map</option><option value="double" title="Place new files, and build the map again each time the placed rows outnumber the rows it was built from">place, rebuild when doubled</option><option value="rebuild">rebuild the map</option></select></label>
+        <div class="stat" id="watchStat"></div>
+      </div>
       <div class="stat" id="stat">No data loaded</div>
       <div id="bar"><div></div></div>
       <div class="btns">
@@ -116,6 +129,8 @@
         <label class="pick">Exaggeration <input id="o_exag" type="number" min="1" max="10" step="0.5" value="1"></label>
         <label class="pick" title="Shrinks chain-like redundant groups (overlapping reads of high-coverage genomes); try 2">Dedup <input id="o_dedup" type="number" min="0" max="8" step="0.5" value="0"></label>
         <label class="pick">Seed <input id="o_seed" type="number" min="0" value="1"></label>
+        <label class="pick" title="FASTQ / FASTA input: reads are counted into canonical k-mers (4: 136 columns, 5: 512). Placing on a map uses the map's k.">k-mer length <select id="o_kmer"><option>3</option><option selected>4</option><option>5</option><option>6</option></select></label>
+        <label class="pick" title="FASTQ / FASTA input: shorter reads are left out">Min read length <input id="o_minLen" type="number" min="0" step="100" value="1000"></label>
         <label class="pick">Compute <select id="o_backend"><option value="auto">GPU if available</option><option value="cpu">CPU only</option></select></label>
       </details>
     </div>
@@ -188,7 +203,7 @@ gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
 // state of the map on screen
 const M = { N: 0, pos: null, posCap: 0, catCap: 0, fileOf: null, kind: null, files: [], hasModel: false, bbox: null,
-  layers: [], layer: 0, sel: new Set(), view: { cx: 0, cy: 0, scale: 1 }, autoFit: true, dirty: true, index: null };
+  layers: [], layer: 0, sel: new Set(), rejoin: new Map(), view: { cx: 0, cy: 0, scale: 1 }, autoFit: true, dirty: true, index: null };
 
 function setPositions(pos) {
   M.pos = pos;
@@ -231,6 +246,13 @@ function makeLayers() {
   if (M.files.length > 1) {
     const cat = new Uint32Array(N); for (let i = 0; i < N; i++) cat[i] = M.fileOf[i] + 1;
     out.push({ name: "file", cat, names: M.files.map(f => f.name), counts: M.files.map(f => f.rows), colours: M.files.map((f, i) => catColour(i)) });
+  }
+  const dirOf = f => f.name.includes("/") ? f.name.slice(0, f.name.lastIndexOf("/")) : "(top)";
+  const dirs = [...new Set(M.files.map(dirOf))];
+  if (dirs.length > 1) {   // files of a watched or dropped folder: colour by subfolder (barcodes)
+    const at = new Map(dirs.map((d, i) => [d, i])), fd = M.files.map(f => at.get(dirOf(f))), counts = new Array(dirs.length).fill(0);
+    const cat = new Uint32Array(N); for (let i = 0; i < N; i++) { cat[i] = fd[M.fileOf[i]] + 1; counts[fd[M.fileOf[i]]]++; }
+    out.push({ name: "folder", cat, names: dirs, counts, colours: dirs.map((d, i) => catColour(i)) });
   }
   if (M.files.some(f => f.kind === "placed")) {
     const cat = new Uint32Array(N); let np = 0; for (let i = 0; i < N; i++) { cat[i] = M.kind[i] + 1; np += M.kind[i]; }
@@ -408,6 +430,8 @@ function startEngine(main) {
 
 const busy = { what: null, optimising: false, run: 0, pending: 0 };
 const S = { refFiles: [], placedFiles: [], labelFiles: [], pendingLabels: [], token: 0, drops: new Map(), firstStatus: true };
+const NAMES = new WeakMap();   // File -> its path inside a watched or dropped folder
+const nameOf = f => NAMES.get(f) || f.name;
 
 function logLine(s) { const l = $("log"); l.textContent += s + "\n"; l.scrollTop = l.scrollHeight; }
 function setStat(s) { $("stat").textContent = s; }
@@ -425,7 +449,13 @@ function setBusy(what) {
 }
 function showFiles() {
   const box = $("files"); box.innerHTML = "";
-  for (const f of M.files) {
+  const n = M.files.length, cut = n > 9;
+  for (let i = 0; i < n; i++) {
+    if (cut && i === 4) {   // a watched folder can hold thousands of files
+      const d = document.createElement("div"); d.className = "stat"; d.textContent = `… ${(n - 8).toLocaleString()} more files`; box.appendChild(d);
+      i = n - 4;
+    }
+    const f = M.files[i];
     const d = document.createElement("div"); d.className = "file";
     d.innerHTML = `<span class="nm"></span><span class="ct">${f.rows.toLocaleString()}</span>`;
     d.children[0].textContent = f.name; d.title = f.name;
@@ -438,7 +468,7 @@ function options() {
   const num = (id, d) => { const v = parseFloat($(id).value); return isFinite(v) ? v : d; };
   const o = { transform: $("o_transform").value, pca: num("o_pca", 128), k: num("o_k", 48), perplexity: num("o_perplexity", -1),
     iters: num("o_iters", 1750), eeIters: num("o_eeIters", 250), exag: num("o_exag", 1), dedup: num("o_dedup", 0), seed: num("o_seed", 1),
-    backend: $("o_backend").value };
+    kmer: num("o_kmer", 4), minLen: num("o_minLen", 1000), backend: $("o_backend").value };
   // any numeric engine option can also be given in the URL (?maxGrid=2048&checkGrad=200&lag=0), which wins
   for (const [k, v] of params) if (k !== "thread" && k !== "backend" && k !== "transform" && v !== "" && isFinite(+v)) o[k] = +v;
   if (params.has("transform")) o.transform = params.get("transform");
@@ -468,14 +498,18 @@ function onEngine(e) {
       M.N = m.N; M.fileOf = m.fileOf; M.kind = m.kind; M.files = m.files; M.hasModel = m.hasModel;
       $("drop").style.display = "none";
       showFiles();
-      { const prev = M.layers[M.layer], was = prev && prev.file ? prev.name : null;
+      { const prev = M.layers[M.layer], was = prev ? prev.name : null, sel = [...M.sel];
         const stale = M.layers.filter(l => l.file && l.cat.length !== M.N);
+        const hadPlaced = M.layers.some(l => l.name === "reference / placed");
         makeLayers();
         const placedLayer = M.layers.findIndex(l => l.name === "reference / placed");
         let pick = was ? M.layers.findIndex(l => l.name === was) : -1;
-        if (m.justPlaced && placedLayer >= 0) pick = placedLayer;
+        if (m.justPlaced && placedLayer >= 0 && !hadPlaced) pick = placedLayer;   // the first placement shows where it went
         showLayers(pick < 0 ? 0 : pick);
-        if (!m.building) for (const l of stale) engine.postMessage({ type: "labels", file: l.file });   // ids changed: join again
+        // rows were added to the layer on screen: keep the legend selection
+        if (M.layers[M.layer].name === was && sel.length && !m.building) { for (const c of sel) M.sel.add(c); palette(); legend(); }
+        // label layers are joined again by id, and the one on screen comes back when it is ready
+        if (!m.building) for (const l of stale) { M.rejoin.set(l.name, l.name === was); engine.postMessage({ type: "labels", file: l.file }); }
       }
       if (m.pos) { setPositions(m.pos); setStat(`${m.N.toLocaleString()} points`); }
       else { M.pos = null; setStat(`${m.N.toLocaleString()} rows`); }
@@ -492,7 +526,9 @@ function onEngine(e) {
       const layer = { name: m.name, cat: m.cat, names: m.names, counts: m.counts, colours, file };
       const at = M.layers.findIndex(l => l.name === m.name);
       if (at >= 0) M.layers[at] = layer; else M.layers.push(layer);
-      showLayers(M.layers.indexOf(layer));
+      const again = M.rejoin.has(m.name), show = !again || M.rejoin.get(m.name);
+      M.rejoin.delete(m.name);
+      showLayers(show ? M.layers.indexOf(layer) : M.layer);
       break;
     }
     case "id": showTip(m); break;
@@ -502,18 +538,21 @@ function onEngine(e) {
       setBusy(null);
       setStat(`${M.N.toLocaleString()} points`);
       for (const f of S.pendingLabels.splice(0)) engine.postMessage({ type: "labels", file: f });
+      pumpWatch();
       break;
     case "cancelled":
       logLine("stopped");
       if (--busy.pending > 0) break;
       setBusy(null); setStat(M.pos ? `${M.N.toLocaleString()} points (stopped)` : "stopped");
+      pumpWatch();
       break;
     case "error":
       logLine("error: " + m.msg); $("logBox").open = true;
       if (m.what === "build" || m.what === "place" || m.what === "model") {
-        if (m.what === "place") S.placedFiles = S.placedFiles.filter(f => M.files.some(x => x.name === f.name && x.kind === "placed"));
+        if (m.what === "place") S.placedFiles = S.placedFiles.filter(f => M.files.some(x => x.name === nameOf(f) && x.kind === "placed"));
         if (--busy.pending > 0) break;
         setBusy(null); setStat("error: " + m.msg);
+        pumpWatch();
       }
       break;
   }
@@ -523,12 +562,12 @@ function build(files) {
   S.refFiles = files.slice(); S.placedFiles = [];
   M.autoFit = true; M.layers = M.layers.filter(l => l.file);
   setBusy("build"); setStat("reading…");
-  send({ type: "build", files, opts: options() });
+  send({ type: "build", files, names: files.map(nameOf), opts: options() });
 }
 function place(files) {
   S.placedFiles.push(...files);
   setBusy("place"); setStat("placing…");
-  send({ type: "place", files, opts: options() });
+  send({ type: "place", files, names: files.map(nameOf), opts: options() });
 }
 
 function ask(title, text, choices) {
@@ -546,15 +585,20 @@ function ask(title, text, choices) {
 
 // Dropped files: tables to embed or place, label files, or a model. With a map on screen, a new table is either
 // placed on it (the map stays as it is) or everything is embedded again with the new rows included.
-async function addFiles(list) {
-  const files = [...list];
-  if (!files.length) return;
-  const kinds = await new Promise(res => { const token = ++S.token; S.drops.set(token, res); engine.postMessage({ type: "classify", token, files }); });
-  const feats = files.filter((f, i) => kinds[i] === "features"), labs = files.filter((f, i) => kinds[i] === "labels"), models = files.filter((f, i) => kinds[i] === "model");
+const classifyFiles = files => new Promise(res => { const token = ++S.token; S.drops.set(token, res); engine.postMessage({ type: "classify", token, files }); });
+function addLabels(labs) {
   for (const f of labs) {
     S.labelFiles = S.labelFiles.filter(x => x.name !== f.name).concat([f]);
     if (M.N && !busy.what) engine.postMessage({ type: "labels", file: f }); else S.pendingLabels.push(f);
   }
+}
+async function addFiles(list) {
+  const files = [...list];
+  if (!files.length) return;
+  const kinds = await classifyFiles(files);
+  const feats = files.filter((f, i) => kinds[i] === "features"), models = files.filter((f, i) => kinds[i] === "model");
+  addLabels(files.filter((f, i) => kinds[i] === "labels"));
+  for (const f of files.filter((f, i) => kinds[i] === "other")) { logLine(`${f.name}: not a table, reads, labels or a model`); if (files.length === 1) setStat(`${f.name}: not recognised`); }
   if (models.length && !busy.what) {
     S.refFiles = []; S.placedFiles = []; M.autoFit = true;
     setBusy("model"); setStat("loading model…");
@@ -576,12 +620,146 @@ async function addFiles(list) {
   } else build(S.refFiles.concat(S.placedFiles, feats));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Watched folder (File System Access API: Chrome, Edge). The folder and its subfolders are scanned every few
+// seconds. A file is taken once it has stopped changing, so one that is still being written waits. The first
+// files build the map; later ones are placed on it, or everything is built again: every time, or each time the
+// placed rows outnumber the rows the map was built from (New files menu).
+// ---------------------------------------------------------------------------------------------
+const WATCH_EXT = /\.(tsv|txt|tab|fsb|fastq|fq|fasta|fa|fna)(\.gz|\.bgz)?$/i;
+const W = { dir: null, seen: new Map(), queue: [], timer: 0, scanning: false, pumping: false, fresh: false, taken: 0, waiting: 0, checked: 0,
+  period: +params.get("watchMs") || 3000, settle: 5000 };
+
+async function* walkDir(dir, prefix, depth) {
+  for await (const [name, h] of dir.entries()) {
+    if (name.startsWith(".")) continue;
+    if (h.kind === "directory") { if (depth < 6) yield* walkDir(h, prefix + name + "/", depth + 1); }
+    else if (WATCH_EXT.test(name)) yield [prefix + name, h];
+  }
+}
+async function scanWatch() {
+  const dir = W.dir;
+  if (!dir || W.scanning) return;
+  W.scanning = true;
+  try {
+    const now = Date.now(), found = [];
+    let waiting = 0;
+    for await (const [path, h] of walkDir(dir, "", 0)) {
+      let e = W.seen.get(path);
+      if (e && e.done) continue;
+      let f;
+      try { f = await h.getFile(); } catch (err) { continue; }
+      const same = e && e.size === f.size && e.mtime === f.lastModified;
+      if (!e) W.seen.set(path, e = {});
+      e.size = f.size; e.mtime = f.lastModified;
+      if (f.size > 0 && (same || now - f.lastModified > W.settle)) { e.done = true; NAMES.set(f, path); found.push(f); }
+      else waiting++;
+    }
+    if (W.dir !== dir) return;
+    found.sort((a, b) => nameOf(a) < nameOf(b) ? -1 : 1);
+    W.queue.push(...found); W.taken += found.length; W.waiting = waiting; W.checked = now;
+  } catch (err) {
+    logLine(`watch: ${err.message || err}`);
+    if (err.name === "NotFoundError" || err.name === "NotAllowedError") { stopWatch(); return; }
+  } finally { W.scanning = false; }
+  showWatch(); pumpWatch();
+}
+// hands the files that are ready to the engine, when it is free
+async function pumpWatch() {
+  if (!W.queue.length || busy.what || W.pumping || $("ask").classList.contains("on")) return;
+  W.pumping = true;
+  try {
+    const files = W.queue.splice(0);
+    const kinds = await classifyFiles(files);
+    const feats = files.filter((f, i) => kinds[i] === "features");
+    addLabels(files.filter((f, i) => kinds[i] === "labels"));
+    if (!feats.length) return;
+    if (busy.what) { W.queue.unshift(...feats); return; }   // something else started meanwhile
+    const policy = $("watchPolicy").value, rows = kind => M.files.reduce((n, f) => n + (f.kind === kind ? f.rows : 0), 0);
+    // "double": the map is built again once the placed rows outnumber the rows it was built from
+    const again = policy === "rebuild" || (policy === "double" && S.refFiles.length > 0 && rows("placed") >= rows("reference"));
+    if (W.fresh) { W.fresh = false; build(feats); }
+    else if (!M.hasModel || again) build(S.refFiles.concat(S.placedFiles, feats));
+    else place(feats);
+  } finally { W.pumping = false; showWatch(); }
+}
+function showWatch() {
+  $("watch").hidden = !W.dir;
+  if (!W.dir) return;
+  $("watchName").textContent = "watching " + W.dir.name; $("watchName").title = W.dir.name;
+  const parts = [`${W.taken.toLocaleString()} file${W.taken === 1 ? "" : "s"} taken`];
+  if (W.queue.length) parts.push(`${W.queue.length} queued`);
+  if (W.waiting) parts.push(`${W.waiting} still being written`);
+  if (W.checked) parts.push("checked " + new Date(W.checked).toLocaleTimeString());
+  $("watchStat").textContent = parts.join(" · ");
+}
+function stopWatch() {
+  if (W.dir) logLine(`stopped watching ${W.dir.name}`);
+  clearInterval(W.timer); W.dir = null; W.queue = []; W.fresh = false;
+  showWatch();
+}
+async function beginWatch(dir) {
+  let fresh = false;
+  if (busy.what) {
+    const a = await ask("A run is in progress", `Stop it and start a new map from the folder ${dir.name}?`, [["Stop it and watch the folder", "go", true], ["Cancel", null]]);
+    if (a !== "go") return;
+    engine.postMessage({ type: "cancel" }); fresh = true;
+  } else if (M.hasModel) {
+    const a = await ask(`Watch ${dir.name}`,
+      "Place the folder's files on the existing map as they arrive, or start a new map from the files that are in the folder now (later files are placed on that one).",
+      [["Place on existing map", "place", true], ["New map from this folder", "fresh"], ["Cancel", null]]);
+    if (!a) return;
+    fresh = a === "fresh";
+  }
+  stopWatch();
+  if (fresh) { S.refFiles = []; S.placedFiles = []; }
+  Object.assign(W, { dir, seen: new Map(), queue: [], fresh, taken: 0, waiting: 0, checked: 0 });
+  logLine(`watching folder ${dir.name}`);
+  showWatch();
+  await scanWatch();
+  W.timer = setInterval(scanWatch, W.period);
+}
+if (self.showDirectoryPicker) {
+  $("watchBtn").hidden = false;
+  $("watchBtn").onclick = async () => { let dir; try { dir = await showDirectoryPicker({ mode: "read" }); } catch (e) { return; } beginWatch(dir); };
+}
+$("watchStop").onclick = stopWatch;
+
+// every file below a dropped folder, for browsers that give no handle to watch
+function entryFiles(entry, prefix, out) {
+  if (entry.isFile) return new Promise(res => entry.file(f => { if (WATCH_EXT.test(f.name)) { NAMES.set(f, prefix + f.name); out.push(f); } res(); }, () => res()));
+  const rd = entry.createReader();
+  const more = () => new Promise(res => rd.readEntries(async es => {
+    for (const e of es) if (!e.name.startsWith(".")) await entryFiles(e, prefix + entry.name + "/", out);
+    if (es.length) await more();
+    res();
+  }, () => res()));
+  return more();
+}
+async function onDrop(e) {
+  const items = [...(e.dataTransfer.items || [])].filter(i => i.kind === "file");
+  if (!items.length) return addFiles(e.dataTransfer.files);
+  // all three have to be asked for before the handler returns
+  const files = items.map(i => i.getAsFile()), entries = items.map(i => i.webkitGetAsEntry ? i.webkitGetAsEntry() : null);
+  const handles = items.map(i => i.getAsFileSystemHandle ? i.getAsFileSystemHandle().catch(() => null) : null);
+  const plain = [], once = [];
+  let watched = false;
+  for (let i = 0; i < items.length; i++) {
+    if (!entries[i] || !entries[i].isDirectory) { if (files[i]) plain.push(files[i]); continue; }
+    const h = await handles[i];
+    if (h && h.kind === "directory" && !watched) { watched = true; beginWatch(h); }
+    else await entryFiles(entries[i], "", once);
+  }
+  if (once.length) { logLine(`${once.length} files read from the dropped folder${self.showDirectoryPicker ? "" : " (this browser cannot watch a folder for new files; Chrome and Edge can)"}`); plain.push(...once); }
+  if (plain.length) addFiles(plain);
+}
+
 $("file").onchange = e => { addFiles(e.target.files); e.target.value = ""; };
 let overN = 0;
 addEventListener("dragenter", e => { e.preventDefault(); overN++; document.body.classList.add("over"); });
 addEventListener("dragleave", () => { if (--overN <= 0) { overN = 0; document.body.classList.remove("over"); } });
 addEventListener("dragover", e => e.preventDefault());
-addEventListener("drop", e => { e.preventDefault(); overN = 0; document.body.classList.remove("over"); addFiles(e.dataTransfer.files); });
+addEventListener("drop", e => { e.preventDefault(); overN = 0; document.body.classList.remove("over"); onDrop(e); });
 $("stop").onclick = () => engine.postMessage({ type: "cancel" });
 $("rebuild").onclick = () => build(S.refFiles.concat(S.placedFiles));
 $("tsv").onclick = () => engine.postMessage({ type: "export", what: "tsv" });
@@ -590,7 +768,7 @@ $("o_backend").onchange = () => engine.postMessage({ type: "probe", opts: option
 
 startEngine(params.get("thread") === "main");
 // for tests
-self.fastsneApp = { M, S, busy, addFiles, options };
+self.fastsneApp = { M, S, W, busy, addFiles, options, beginWatch, stopWatch };
 </script>
 </body>
 </html>
